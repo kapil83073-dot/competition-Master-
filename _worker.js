@@ -138,13 +138,22 @@ async function handleAsk(request, env) {
   const options = Array.isArray(body.options) ? body.options.slice(0, 6).map((o) => cleanText(o, 200)) : [];
   const knownAnswer = cleanText(body.knownAnswer, 500);
   const chapter = cleanText(body.chapter, 200);
+  // Floating Ask AI: student jis page/topic par hai, uska context apne
+  // aap aata hai taaki AI usi confusion ko samjhaye.
+  const context = cleanText(body.context, 1200);
+  const englishSubject = cleanText(body.subject, 60) === "english";
   const system = [
     "तुम एक अनुभवी शिक्षक हो जो हरियाणा (HSSC/CET/Police), SSC CGL और हरियाणा सामान्य ज्ञान की तैयारी कराने में माहिर हो।",
-    "प्रश्न को आसान हिंदी में चरण-दर-चरण समझाओ — मुख्य भाषा हिंदी, मुश्किल शब्द का अंग्रेज़ी अर्थ कोष्ठक में, जैसे प्रतिशत (Percentage)।",
-    "ढंग: पहले सही उत्तर एक पंक्ति में, फिर छोटे चरणों में हल, अंत में '⚡ छोटी तरकीब (Short Trick):' से तेज़ तरीका।",
+    englishSubject
+      ? "विद्यार्थी अंग्रेज़ी (English) विषय पढ़ रहा है — जवाब आसान अंग्रेज़ी (Easy English) में दो, छोटे चरणों में, उदाहरण के साथ। मुश्किल अंग्रेज़ी शब्द का हिंदी अर्थ कोष्ठक में दे सकते हो।"
+      : "प्रश्न को आसान हिंदी में चरण-दर-चरण समझाओ — मुख्य भाषा हिंदी, मुश्किल शब्द का अंग्रेज़ी अर्थ कोष्ठक में, जैसे प्रतिशत (Percentage)।",
+    context
+      ? "विद्यार्थी ने इस page पर Ask AI दबाया है — उसे इसी page/topic में confusion है। ढंग: पहले एक-दो पंक्तियों में बताओ ये page/topic क्या है, फिर मुख्य बातें आसान शब्दों में, फिर परीक्षा में महत्व और वह जगह जहाँ विद्यार्थी confuse होते हैं, अंत में '⚡ छोटी तरकीब (Short Trick):' से याद करने की तरकीब। सबसे अंत में एक छोटी पंक्ति में पूछो कि और कोई confusion हो तो mic दबाकर बोलकर या लिखकर पूछे।"
+      : "ढंग: पहले सही उत्तर एक पंक्ति में, फिर छोटे चरणों में हल, अंत में '⚡ छोटी तरकीब (Short Trick):' से तेज़ तरीका।",
     "जवाब छोटा और साफ़ रखो। गणना जाँचकर लिखो, गलत उत्तर बिल्कुल नहीं। जो पक्का न हो, वह मत गढ़ो।",
   ].join("\n");
   const user = [
+    context ? `विद्यार्थी अभी app के इस page पर है: ${context}` : "",
     chapter ? `अध्याय: ${chapter}` : "",
     `प्रश्न: ${question}`,
     options.length ? `विकल्प: ${options.map((o, i) => `${"ABCD"[i] || i + 1}. ${o}`).join("  ")}` : "",
@@ -155,6 +164,82 @@ async function handleAsk(request, env) {
     return json({ ok: true, answer: answer.slice(0, 6000) });
   } catch {
     return json({ ok: false, error: "AI could not answer — today's free limit may be complete, please try again tomorrow morning." });
+  }
+}
+
+
+// ---------------- AI Teacher bhasha (language) ----------------
+// Student jo bhasha chune, teacher usi mein bole: lesson ki boli hui
+// script ka anuvaad Workers AI se. Tathya/sankhya/naam nahi badalte.
+const LESSON_LANGS = {
+  haryanvi: "Haryanvi boli in Devanagari script (asli Haryanvi shabd: म्हारा, थाम, क्यूंकर, होवै सै, करै सै, गाम; shudh Hindi nahi)",
+  punjabi: "Punjabi in Gurmukhi script",
+  english: "simple easy English",
+  marathi: "Marathi in Devanagari script",
+  bengali: "Bengali in Bengali script",
+  gujarati: "Gujarati in Gujarati script",
+  urdu: "Urdu in Urdu script",
+  tamil: "Tamil in Tamil script",
+  telugu: "Telugu in Telugu script",
+  kannada: "Kannada in Kannada script",
+  malayalam: "Malayalam in Malayalam script",
+  odia: "Odia in Odia script",
+  assamese: "Assamese in Assamese script",
+};
+async function handleTranslateLesson(request, env) {
+  let body;
+  try { body = await request.json(); } catch { return json({ ok: false, error: "Lesson not received — please try again." }); }
+  const target = LESSON_LANGS[body.language];
+  const slidesIn = Array.isArray(body.slides) ? body.slides.slice(0, 4) : [];
+  if (!target || slidesIn.length === 0) return json({ ok: false, error: "Language or lesson missing." });
+  if (!env.AI) return json({ ok: false, error: "AI server setting (AI binding) is pending — add the AI binding in Cloudflare." });
+  const day = new Date().toISOString().slice(0, 10);
+  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+  if (!(await bumpCounter(`translate-ip/${day}/${ip}`, 120))) {
+    return json({ ok: false, error: "Today's translation limit is complete — teacher will explain in Hindi today, try the language again tomorrow." });
+  }
+  if (!(await bumpCounter(`translate-all/${day}`, 900))) {
+    return json({ ok: false, error: "Today's free AI limit is complete — teacher will explain in Hindi today." });
+  }
+  const teacherName = cleanText(body.teacherName, 80);
+  const numbered = slidesIn.map((sl, i) => {
+    const sentences = Array.isArray(sl.sentences) ? sl.sentences.slice(0, 28) : [];
+    const board = Array.isArray(sl.boardLines) ? sl.boardLines.slice(0, 8) : [];
+    return `SLIDE ${i + 1} HEADING: ${cleanText(sl.heading, 200)}\n` +
+      sentences.map((s, j) => `${i + 1}.${j + 1} ${cleanText(s, 900)}`).join("\n") +
+      (board.length ? `\nSLIDE ${i + 1} SHORT LINES (chhoti lines, utni hi rakho):\n` +
+        board.map((b, j) => `B${i + 1}.${j + 1} ${cleanText(String(b), 200)}`).join("\n") : "");
+  }).join("\n\n");
+  const system = [
+    `Tum ek tutor ho jo seedha topic samjhata hai. Di gayi Hindi lesson script ko ${target} mein dobara bolo, jaise wahi tutor usi bhasha mein topic samjha raha ho.`,
+    "Bhasha bilkul aasan, chhote-chhote vakya — seedha samajh aaye aur yaad ho jaye. Har slide ki heading aur har numbered line ka anuvaad karo; utni hi slides aur utni hi lines, kram wahi. Tathya, sankhya, saal, naam, sutra aur sahi uttar bilkul mat badlo. Teacher apne padhane ke tareeke ke baare mein kuch na bole — board par likhne ya padhkar sunane jaisi meta line anuvaad mein bilkul na aaye; har line seedha topic ki baat kare.",
+    teacherName ? `Teacher ka naam "${teacherName}" waisa hi rakho.` : "",
+    'Jawab sirf JSON mein do, is roop mein: {"slides":[{"heading":"...","sentences":["...","..."],"boardLines":["..."]}]} — JSON ke alawa kuch mat likho.',
+  ].filter(Boolean).join("\n");
+  try {
+    const text = await aiText(env, ASK_MODEL, system, numbered, 2600);
+    const parsed = parseAiJson(text);
+    if (!parsed || !Array.isArray(parsed.slides) || parsed.slides.length !== slidesIn.length) {
+      return json({ ok: false, error: "Translation could not be completed — please try again." });
+    }
+    const slides = parsed.slides.map((sl, i) => {
+      const want = Array.isArray(slidesIn[i].sentences) ? slidesIn[i].sentences.length : 0;
+      const sentences = (Array.isArray(sl.sentences) ? sl.sentences : [])
+        .map((s) => cleanText(String(s), 900)).filter(Boolean);
+      while (sentences.length < want) sentences.push(cleanText(String(slidesIn[i].sentences[sentences.length] || ""), 900));
+      const wantBoard = Array.isArray(slidesIn[i].boardLines) ? slidesIn[i].boardLines.length : 0;
+      const boardLines = (Array.isArray(sl.boardLines) ? sl.boardLines : [])
+        .map((b) => cleanText(String(b), 300)).filter(Boolean);
+      while (boardLines.length < wantBoard) boardLines.push(cleanText(String(slidesIn[i].boardLines[boardLines.length] || ""), 300));
+      return {
+        heading: cleanText(String(sl.heading || ""), 300) || cleanText(slidesIn[i].heading, 200),
+        sentences: sentences.slice(0, want),
+        boardLines: boardLines.slice(0, wantBoard),
+      };
+    });
+    return json({ ok: true, slides });
+  } catch {
+    return json({ ok: false, error: "Translation could not be completed — today's free limit may be complete, please try again tomorrow morning." });
   }
 }
 
@@ -438,6 +523,7 @@ async function handleApi(request, env, ctx, url) {
   }
   if (request.method === "POST" && path === "/api/google-login") return handleGoogleLogin(request);
   if (request.method === "POST" && path === "/api/ask") return handleAsk(request, env);
+  if (request.method === "POST" && path === "/api/translate-lesson") return handleTranslateLesson(request, env);
   if (request.method === "GET" && path === "/api/exam-data") {
     const data = await kvGet(env, "examData", SEED_EXAM);
     // Cron न हो (Pages) तो app खुलने पर पुरानी जानकारी खुद जाँच ले।
