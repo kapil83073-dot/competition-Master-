@@ -180,6 +180,18 @@
       if (bar) bar.style.display = "flex";
     }
     window.__cmAwaazStatus = setStatus;
+    /* Purane crash screen se bina-awaaz mode mein fase user ke liye
+       ek baar auto-clear (2027-01-02: Kapil ka lecture khula par
+       awaaz band mode atka raha). Fix flag lagne ke baad agar user
+       khud dobara bina-awaaz chune to mode waisa hi rahega. */
+    try {
+      if (localStorage.getItem("cm-voice-off") === "1" &&
+          localStorage.getItem("cm-voice-off-fix-v2") !== "1") {
+        localStorage.removeItem("cm-voice-off");
+        localStorage.setItem("cm-voice-off-fix-v2", "1");
+        setStatus("Awaaz chalu kar di hai — 🔊 Awaaz test karo dabao");
+      }
+    } catch (e) {}
     function ensureBar() {
       if (bar || !document.body) return;
       bar = document.createElement("div");
@@ -192,13 +204,20 @@
       btn.textContent = "🔊 Awaaz test karo";
       btn.style.cssText = "background:#22c55e;color:#fff;border:0;border-radius:999px;padding:8px 12px;font:700 13px system-ui,sans-serif;white-space:nowrap";
       btn.onclick = function () {
+        /* Test dabana matlab user awaaz chahta hai: bina-awaaz mode
+           pehle band karo, warna speak() test ko bhi caption mode
+           mein daal deta tha aur mode kabhi band hi nahi hota tha. */
+        try {
+          localStorage.removeItem("cm-voice-off");
+          localStorage.setItem("cm-voice-off-fix-v2", "1");
+        } catch (e) {}
         var extra = "";
         try { if (window.AndroidTTS && window.AndroidTTS.status) extra = " (" + window.AndroidTTS.status() + ")"; } catch (e) {}
-        setStatus("Awaaz test chal raha hai…" + extra);
+        setStatus("Awaaz chalu kar di hai, test chal raha hai…" + extra);
         var u = new SpeechSynthesisUtterance("नमस्ते, मैं आपका शिक्षक हूँ। आवाज़ आ रही है।");
-        u.lang = "hi-IN"; u.rate = 1;
+        u.lang = "hi-IN"; u.rate = 1; u.__cmForceSpeak = true;
         u.onstart = function () { setStatus("✅ Awaaz test: awaaz aa rahi hai" + extra); };
-        u.onend = function () { setStatus("✅ Awaaz test poora hua" + extra); };
+        u.onend = function () { setStatus("✅ Awaaz test poora hua — ab lecture chalao, awaaz aani chahiye. Na aaye to lecture band karke dobara kholo." + extra); };
         u.onerror = function (e) { setStatus("❌ Awaaz test fail: " + ((e && e.error) || "unknown") + extra); };
         synth.speak(u);
       };
@@ -367,6 +386,10 @@
         try { if (utt && utt.voice && utt.voice.voiceURI && String(utt.voice.voiceURI).indexOf("cm-teacher-") === 0) utt.voice = null; } catch (e0) {}
         var voiceOff = false;
         try { voiceOff = localStorage.getItem("cm-voice-off") === "1"; } catch (e1) {}
+        if (voiceOff && utt && utt.__cmForceSpeak) {
+          try { localStorage.removeItem("cm-voice-off"); } catch (e4) {}
+          voiceOff = false;
+        }
         if (voiceOff) { setStatus("Awaaz band hai (bina awaaz mode) — caption padho"); setTimeout(function () { try { if (utt.onstart) utt.onstart({}); } catch (e2) {} setTimeout(function () { try { if (utt.onend) utt.onend({}); } catch (e3) {} }, 400); }, 50); return; }
         queue.push({ utt: utt, started: false, cancelled: false }); next();
       } catch (e) { try { if (utt && utt.onerror) utt.onerror({ error: "synthesis-failed" }); } catch (e2) {} } },
