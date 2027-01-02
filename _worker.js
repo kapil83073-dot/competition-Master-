@@ -413,42 +413,42 @@ async function handleTranscribe(request, env) {
   if (!(await bumpCounter(`mic-ip/${day}/${ip}`, 200))) {
     return json({ ok: false, error: "Aaj ki mic limit poori ho gayi — keyboard mic use karo." }, 429);
   }
-  // App bhasha bhejta hai (Hindi default, English subject mein en).
-  // Pehle worker use ignore karta tha, isliye Hindi awaaz English
-  // tukde ("You") mein likh jati thi. Ab language hint + prompt jata hai.
-  const langRaw = String(body.language || "hi").toLowerCase().split("-")[0];
-  const lang = ["hi", "en", "pa", "mr", "bn", "gu", "ur", "ta", "te", "kn", "ml", "or", "as"].includes(langRaw) ? langRaw : "hi";
+  // Kapil 2027-01-02: mic saari bhasha samjhe — boli hui bhasha
+  // Whisper khud pehchane (auto-detect), koi bhasha force nahi.
+  // Sirf JAWAB ki bhasha app setting se set hoti hai (answerLanguage),
+  // woh transcription ko nahi badalti, sirf jawab ke liye wapas jati hai.
+  const answerLanguage = String(body.answerLanguage || body.language || "hi").toLowerCase().split("-")[0];
   const durationMs = Number(body.durationMs) || 0;
   if (durationMs && durationMs < 700) {
     return json({ ok: false, error: "too-short" }, 400);
   }
-  const prompt = lang === "en"
-    ? "A student is asking a question about Haryana GK, SSC and government job exam preparation in English."
-    : "यह हरियाणा, SSC और सरकारी नौकरी की तैयारी का सवाल है। विद्यार्थी हिंदी या हिंग्लिश में बोल रहा है, जैसे हरियाणा के पहले मुख्यमंत्री कौन थे।";
   const runTurbo = (extra) => {
     const input = {
       audio: audioBase64,
       task: "transcribe",
-      language: lang,
-      initial_prompt: prompt,
+      // language jaan-bujh kar NAHI bhejte: auto-detect har bhasha.
       condition_on_previous_text: false,
       no_speech_threshold: 0.4,
       ...extra,
     };
-    if (!input.initial_prompt) delete input.initial_prompt;
     return env.AI.run("@cf/openai/whisper-large-v3-turbo", input);
   };
   const textOf = (out) => String((out && (out.text || out.transcription)) || "").trim();
+  const langOf = (out) => String((out && (out.language || (out.transcription_info && out.transcription_info.language))) || "").trim();
   try {
     let text = "";
+    let detectedLanguage = "";
     try {
-      text = textOf(await runTurbo({}));
+      const first = await runTurbo({});
+      text = textOf(first);
+      detectedLanguage = langOf(first);
       // Bahut chhota tukda aaya ("You"/"U") to dusre tareeke se phir
-      // suno: VAD ke saath, bina prompt ke. Lamba wala jawab rakho.
+      // suno: VAD ke saath, phir bhi auto-detect. Lamba wala rakho.
       if (text.replace(/\s+/g, "").length < 4) {
         try {
-          const retry = textOf(await runTurbo({ vad_filter: true, initial_prompt: undefined }));
-          if (retry.length > text.length) text = retry;
+          const retryOut = await runTurbo({ vad_filter: true });
+          const retry = textOf(retryOut);
+          if (retry.length > text.length) { text = retry; detectedLanguage = langOf(retryOut) || detectedLanguage; }
         } catch { /* pehla jawab hi rakho */ }
       }
     } catch {
@@ -458,7 +458,7 @@ async function handleTranscribe(request, env) {
       text = textOf(await env.AI.run("@cf/openai/whisper", { audio: [...bytes] }));
     }
     if (!text) throw new Error("empty transcript");
-    return json({ ok: true, text });
+    return json({ ok: true, text, detectedLanguage, answerLanguage });
   } catch {
     return json({ ok: false, error: "Is baar awaaz likh nahi payi — ek baar phir saaf bolo." }, 502);
   }

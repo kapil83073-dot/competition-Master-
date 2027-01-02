@@ -135,7 +135,8 @@
         var b64 = String(reader.result || "").split(",")[1] || "";
         var payload = JSON.stringify({
           audioBase64: b64,
-          language: String(self.lang || "hi-IN").split("-")[0],
+          spokenLanguage: "auto",
+          answerLanguage: String(self.lang || "hi-IN").split("-")[0],
           durationMs: durationMs,
           mimeType: blob.type || ""
         });
@@ -272,7 +273,32 @@
       camBtn.addEventListener("click", function () {
         choice.style.display = choice.style.display === "none" ? "flex" : "none";
       });
-      camPick.addEventListener("click", function () { camInput.click(); });
+      function usePhotoData(data) {
+        if (!data) return;
+        photoData = data;
+        thumb.src = data;
+        pText.textContent = "Photo taiyaar hai — sawal likho ya bolo, phir Send dabao.";
+        preview.style.display = "flex";
+        choice.style.display = "none";
+        if (!input.value.trim()) setInput(input, "Is photo mein kya hai, samjhao");
+        input.focus();
+      }
+      camPick.addEventListener("click", function () {
+        choice.style.display = "none";
+        /* Android app: seedha camera khulega (native bridge).
+           WebView ka file chooser capture ko ignore karke gallery
+           khol deta tha (Kapil 2027-01-02). Browser mein purana
+           capture wala input chalega. */
+        if (window.AndroidCamera && window.AndroidCamera.takePhoto) {
+          window.__cmCameraPhoto = function (data) { usePhotoData(data); };
+          window.__cmCameraError = function (msg) {
+            pText.textContent = msg || "Camera nahi khula — Gallery se photo chuno.";
+            preview.style.display = "flex";
+          };
+          try { window.AndroidCamera.takePhoto(); return; } catch (e) {}
+        }
+        camInput.click();
+      });
       galPick.addEventListener("click", function () { galInput.click(); });
       removeBtn.addEventListener("click", function () {
         photoData = null;
