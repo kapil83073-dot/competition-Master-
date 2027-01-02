@@ -141,22 +141,39 @@
           mimeType: blob.type || ""
         });
         var send = function () {
+          var ctrl = window.AbortController ? new AbortController() : null;
+          var timer = ctrl ? setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, 50000) : null;
           return fetch("/api/transcribe", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: payload
-          }).then(function (r) { return r.json(); });
+            body: payload,
+            signal: ctrl ? ctrl.signal : undefined
+          }).then(function (r) { if (timer) clearTimeout(timer); return r.json(); });
+        };
+        var showError = function (msg) {
+          /* Chup-chaap khaali mat chhodo: wajah box mein saaf dikhao. */
+          try {
+            var els = document.querySelectorAll('input[aria-label="Write your question"]');
+            for (var i = 0; i < els.length; i++) {
+              var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+              setter.call(els[i], msg);
+              els[i].dispatchEvent(new Event("input", { bubbles: true }));
+            }
+          } catch (e) { clearInterim(); }
         };
         send().catch(function () { return send(); }).then(function (data) {
           if (data && data.ok && data.text) {
             if (self.onresult) self.onresult({ results: [[{ transcript: data.text }]] });
+          } else if (data && data.error === "too-short") {
+            showError("Kuch suna nahi — mic dabakar thoda lamba bolo");
+            if (self.onerror) self.onerror({ error: "no-speech" });
           } else {
-            clearInterim();
-            if (self.onerror) self.onerror({ error: data && data.error === "too-short" ? "no-speech" : "network" });
+            showError((data && data.error) || "Awaaz likh nahi payi — ek baar phir bolo");
+            if (self.onerror) self.onerror({ error: "network" });
           }
           if (self.onend) self.onend({});
         }).catch(function () {
-          clearInterim();
+          showError("Internet jud nahi paya — mic ek baar phir dabao");
           if (self.onerror) self.onerror({ error: "network" });
           if (self.onend) self.onend({});
         });
@@ -830,5 +847,84 @@ App khul na raha ho to neeche diye email par likho, account delete kar diya jaye
         if (b) b.style.display = "block";
       }, 10000);
     </script>
-  </body>
+  
+<script>
+/* Ask AI writing box (Kapil 2027-01-02 photo): safed lambi pill,
+   kaala + baayein, Message placeholder, kaala mic, halke neele gole
+   mein send. Poora Ask AI safed/kaala/halka-neela. */
+(function () {
+  try {
+    var MIC_SVG = '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#111" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3" fill="#111" stroke="none"></rect><path d="M5 10a7 7 0 0 0 14 0"></path><path d="M12 19v3"></path></svg>';
+    function isDark() {
+      var h = document.documentElement;
+      return h.classList.contains("dark") || h.dataset.theme === "dark" ||
+        document.body.classList.contains("dark");
+    }
+    function styleDialog(dialog) {
+      if (isDark()) return;
+      dialog.style.setProperty("--surface", "#ffffff");
+      dialog.style.setProperty("--surface-alt", "#f3f7fb");
+      dialog.style.setProperty("--border", "#dbe7f3");
+      dialog.style.setProperty("--accent", "#38bdf8");
+      dialog.style.setProperty("--accent-soft", "#e0f2fe");
+      dialog.style.setProperty("--on-accent", "#111111");
+      dialog.style.background = "#ffffff";
+      dialog.style.color = "#111111";
+      var form = dialog.querySelector("form");
+      var input = dialog.querySelector('input[aria-label="Write your question"]');
+      if (!form || !input) return;
+      form.style.background = "#ffffff";
+      form.style.border = "1px solid #dbe7f3";
+      form.style.borderRadius = "999px";
+      form.style.boxShadow = "0 2px 14px rgba(56,189,248,.18)";
+      form.style.padding = "6px 8px";
+      form.style.alignItems = "center";
+      form.style.gap = "4px";
+      input.placeholder = "Message";
+      input.style.background = "transparent";
+      input.style.border = "none";
+      input.style.boxShadow = "none";
+      input.style.outline = "none";
+      input.style.color = "#111111";
+      input.style.caretColor = "#0284c7";
+      input.style.fontSize = "18px";
+      input.style.minHeight = "48px";
+      var btns = form.querySelectorAll("button");
+      for (var i = 0; i < btns.length; i++) {
+        var b = btns[i], label = b.getAttribute("aria-label") || "";
+        b.style.boxShadow = "none";
+        if (label.indexOf("Photo se sawal") >= 0) {
+          b.innerHTML = '<span style="font-size:30px;line-height:1;color:#111;font-weight:400">+</span>';
+          b.style.background = "transparent"; b.style.border = "none";
+          b.style.width = "44px"; b.style.minHeight = "48px"; b.style.flexShrink = "0";
+          form.insertBefore(b, form.firstChild);
+        } else if (label.indexOf("Mic") >= 0 || label.indexOf("Speak Your Question") >= 0) {
+          if (!b.dataset.cmMicIcon) { b.innerHTML = MIC_SVG; b.dataset.cmMicIcon = "1"; }
+          if (label.indexOf("Stop") < 0) b.style.background = "transparent";
+          b.style.border = "none"; b.style.width = "44px";
+          b.style.minHeight = "48px"; b.style.flexShrink = "0";
+          form.insertBefore(b, input.nextSibling);
+        } else if (label === "Send Question") {
+          b.innerHTML = '<span style="font-size:22px;line-height:1;color:#111;font-weight:800">↑</span>';
+          b.style.background = "#bae6fd"; b.style.border = "none";
+          b.style.width = "48px"; b.style.height = "48px";
+          b.style.minHeight = "48px"; b.style.borderRadius = "999px";
+          b.style.padding = "0"; b.style.flexShrink = "0";
+          form.appendChild(b);
+        } else if (label === "Clear Question") {
+          b.style.background = "transparent"; b.style.border = "none";
+          b.style.color = "#111"; b.style.width = "36px"; b.style.minHeight = "48px";
+        }
+      }
+    }
+    function scan() {
+      var dialogs = document.querySelectorAll('[role="dialog"][aria-label="Ask AI"]');
+      for (var i = 0; i < dialogs.length; i++) styleDialog(dialogs[i]);
+    }
+    new MutationObserver(scan).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-label", "class"] });
+    scan();
+  } catch (e) { /* design na lage to Ask AI waisa hi chalega */ }
+})();
+</script>
+</body>
 </html>

@@ -451,7 +451,10 @@ async function handleTranscribe(request, env) {
           if (retry.length > text.length) { text = retry; detectedLanguage = langOf(retryOut) || detectedLanguage; }
         } catch { /* pehla jawab hi rakho */ }
       }
-    } catch {
+    } catch { /* neeche fallback chalega */ }
+    if (!text) {
+      // Turbo khaali/error de to purana Whisper bhi try karo —
+      // kuch phone ki recording (mp4/aac) turbo par atak jati hai.
       const binary = atob(audioBase64);
       const bytes = new Uint8Array(binary.length);
       for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
