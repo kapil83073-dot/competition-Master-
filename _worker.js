@@ -315,6 +315,104 @@ async function handleDevVideoFile(request, env, id) {
   return new Response(bytes, { headers: { ...headers, "Content-Length": String(total) } });
 }
 
+
+// ---------------- Teacher awaaz (server TTS fallback) ----------------
+// Android WebView mein Hindi voice aksar nahi milti. Phone voice na
+// mile to app yahan se awaaz mangta hai. Workers AI ke TTS model
+// (melotts/aura) Hindi nahi bolte, isliye free translate-tts awaaz
+// server se laakar dete hain. Text chhote tukdon mein jata hai.
+const TTS_LANGS = {
+  hi: "hi", pa: "pa", en: "en-IN", mr: "mr", bn: "bn", gu: "gu",
+  ur: "ur", ta: "ta", te: "te", kn: "kn", ml: "ml", or: "or", as: "as",
+};
+function ttsChunks(text) {
+  const clean = String(text || "").replace(/\s+/g, " ").trim().slice(0, 600);
+  if (!clean) return [];
+  const parts = clean.match(/[^।.!?,;]+[।.!?,;]?\s*/g) || [clean];
+  const chunks = [];
+  let cur = "";
+  for (const part of parts) {
+    let p = part.trim();
+    while (p.length > 180) {
+      const cut = p.lastIndexOf(" ", 180);
+      const at = cut > 60 ? cut : 180;
+      if (cur) { chunks.push(cur); cur = ""; }
+      chunks.push(p.slice(0, at).trim());
+      p = p.slice(at).trim();
+    }
+    if (cur && cur.length + p.length + 1 > 180) { chunks.push(cur); cur = p; }
+    else cur = cur ? cur + " " + p : p;
+  }
+  if (cur) chunks.push(cur);
+  return chunks.filter(Boolean).slice(0, 6);
+}
+async function handleTts(request, env) {
+  let body;
+  try { body = await request.json(); } catch { return json({ ok: false, error: "Text nahi mila." }, 400); }
+  const langKey = String(body.lang || "hi-IN").split("-")[0].toLowerCase();
+  const tl = TTS_LANGS[langKey];
+  const chunks = ttsChunks(body.text);
+  if (!tl || chunks.length === 0) return json({ ok: false, error: "Bhasha ya text sahi nahi hai." }, 400);
+  const day = new Date().toISOString().slice(0, 10);
+  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+  if (!(await bumpCounter(`tts-ip/${day}/${ip}`, 600))) {
+    return json({ ok: false, error: "Aaj ki awaaz limit poori ho gayi — kal phir sunna." }, 429);
+  }
+  const audios = [];
+  for (const chunk of chunks) {
+    const url = "https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl="
+      + encodeURIComponent(tl) + "&q=" + encodeURIComponent(chunk);
+    let res;
+    try {
+      res = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36" } });
+    } catch { return json({ ok: false, error: "Awaaz server tak nahi pahuncha — internet check karo." }, 502); }
+    if (!res.ok) return json({ ok: false, error: "Awaaz nahi ban payi — thodi der baad phir koshish karo." }, 502);
+    audios.push(new Uint8Array(await res.arrayBuffer()));
+  }
+  const total = audios.reduce((n, a) => n + a.length, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const a of audios) { out.set(a, off); off += a.length; }
+  return new Response(out, {
+    headers: { "Content-Type": "audio/mpeg", "Cache-Control": "private, max-age=86400" },
+  });
+}
+
+
+// ---------------- Ask AI mic (server transcribe) ----------------
+// Android WebView ka SpeechRecognition permission par atak jata hai,
+// isliye app recording bhejta hai aur Workers AI Whisper use likhta hai.
+async function handleTranscribe(request, env) {
+  let body;
+  try { body = await request.json(); } catch { return json({ ok: false, error: "Recording nahi mili — phir bolo." }, 400); }
+  const audioBase64 = typeof body.audioBase64 === "string" ? body.audioBase64 : "";
+  if (!audioBase64 || audioBase64.length > 12000000) {
+    return json({ ok: false, error: "Recording padh nahi payi — phir record karo." }, 400);
+  }
+  if (!env.AI) return json({ ok: false, error: "AI server setting (AI binding) pending hai." }, 503);
+  const day = new Date().toISOString().slice(0, 10);
+  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+  if (!(await bumpCounter(`mic-ip/${day}/${ip}`, 200))) {
+    return json({ ok: false, error: "Aaj ki mic limit poori ho gayi — keyboard mic use karo." }, 429);
+  }
+  try {
+    let out = null;
+    try {
+      out = await env.AI.run("@cf/openai/whisper-large-v3-turbo", { audio: audioBase64, task: "transcribe" });
+    } catch {
+      const binary = atob(audioBase64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+      out = await env.AI.run("@cf/openai/whisper", { audio: [...bytes] });
+    }
+    const text = String((out && (out.text || out.transcription)) || "").trim();
+    if (!text) throw new Error("empty transcript");
+    return json({ ok: true, text });
+  } catch {
+    return json({ ok: false, error: "Is baar awaaz likh nahi payi — ek baar phir saaf bolo." }, 502);
+  }
+}
+
 // ---------------- Ask AI ----------------
 async function handleAsk(request, env) {
   let body;
@@ -719,6 +817,8 @@ async function handleApi(request, env, ctx, url) {
     return json({ ok: false, error: "Not allowed." }, 403);
   }
   if (request.method === "POST" && path === "/api/google-login") return handleGoogleLogin(request);
+  if (request.method === "POST" && path === "/api/tts") return handleTts(request, env);
+  if (request.method === "POST" && path === "/api/transcribe") return handleTranscribe(request, env);
   if (request.method === "POST" && path === "/api/ask") return handleAsk(request, env);
   if (request.method === "POST" && path === "/api/translate-lesson") return handleTranslateLesson(request, env);
   if (request.method === "GET" && path === "/api/exam-data") {
