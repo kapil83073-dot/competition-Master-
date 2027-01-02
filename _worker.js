@@ -413,21 +413,107 @@ async function handleTranscribe(request, env) {
   if (!(await bumpCounter(`mic-ip/${day}/${ip}`, 200))) {
     return json({ ok: false, error: "Aaj ki mic limit poori ho gayi — keyboard mic use karo." }, 429);
   }
+  // App bhasha bhejta hai (Hindi default, English subject mein en).
+  // Pehle worker use ignore karta tha, isliye Hindi awaaz English
+  // tukde ("You") mein likh jati thi. Ab language hint + prompt jata hai.
+  const langRaw = String(body.language || "hi").toLowerCase().split("-")[0];
+  const lang = ["hi", "en", "pa", "mr", "bn", "gu", "ur", "ta", "te", "kn", "ml", "or", "as"].includes(langRaw) ? langRaw : "hi";
+  const durationMs = Number(body.durationMs) || 0;
+  if (durationMs && durationMs < 700) {
+    return json({ ok: false, error: "too-short" }, 400);
+  }
+  const prompt = lang === "en"
+    ? "A student is asking a question about Haryana GK, SSC and government job exam preparation in English."
+    : "यह हरियाणा, SSC और सरकारी नौकरी की तैयारी का सवाल है। विद्यार्थी हिंदी या हिंग्लिश में बोल रहा है, जैसे हरियाणा के पहले मुख्यमंत्री कौन थे।";
+  const runTurbo = (extra) => {
+    const input = {
+      audio: audioBase64,
+      task: "transcribe",
+      language: lang,
+      initial_prompt: prompt,
+      condition_on_previous_text: false,
+      no_speech_threshold: 0.4,
+      ...extra,
+    };
+    if (!input.initial_prompt) delete input.initial_prompt;
+    return env.AI.run("@cf/openai/whisper-large-v3-turbo", input);
+  };
+  const textOf = (out) => String((out && (out.text || out.transcription)) || "").trim();
   try {
-    let out = null;
+    let text = "";
     try {
-      out = await env.AI.run("@cf/openai/whisper-large-v3-turbo", { audio: audioBase64, task: "transcribe" });
+      text = textOf(await runTurbo({}));
+      // Bahut chhota tukda aaya ("You"/"U") to dusre tareeke se phir
+      // suno: VAD ke saath, bina prompt ke. Lamba wala jawab rakho.
+      if (text.replace(/\s+/g, "").length < 4) {
+        try {
+          const retry = textOf(await runTurbo({ vad_filter: true, initial_prompt: undefined }));
+          if (retry.length > text.length) text = retry;
+        } catch { /* pehla jawab hi rakho */ }
+      }
     } catch {
       const binary = atob(audioBase64);
       const bytes = new Uint8Array(binary.length);
       for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-      out = await env.AI.run("@cf/openai/whisper", { audio: [...bytes] });
+      text = textOf(await env.AI.run("@cf/openai/whisper", { audio: [...bytes] }));
     }
-    const text = String((out && (out.text || out.transcription)) || "").trim();
     if (!text) throw new Error("empty transcript");
     return json({ ok: true, text });
   } catch {
     return json({ ok: false, error: "Is baar awaaz likh nahi payi — ek baar phir saaf bolo." }, 502);
+  }
+}
+
+
+// ---------------- Ask AI camera (photo se sawal) ----------------
+// Photo sirf jawab ke liye AI ko jati hai, KV mein save nahi hoti.
+async function handleAskImage(request, env) {
+  let body;
+  try { body = await request.json(); } catch { return json({ ok: false, error: "Photo nahi mili — phir bhejo." }, 400); }
+  const image = typeof body.imageBase64 === "string" ? body.imageBase64 : "";
+  const question = cleanText(body.question, 500) || "Is photo mein kya hai, samjhao";
+  if (!image || image.length > 2500000) {
+    return json({ ok: false, error: "Photo bahut badi hai — chhoti photo bhejo." }, 400);
+  }
+  if (!env.AI) return json({ ok: false, error: "AI server setting (AI binding) pending hai." }, 503);
+  const day = new Date().toISOString().slice(0, 10);
+  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+  if (!(await bumpCounter(`photo-ip/${day}/${ip}`, 30))) {
+    return json({ ok: false, error: "Aaj ki photo limit poori ho gayi — kal phir bhejo." }, 429);
+  }
+  const dataUrl = image.startsWith("data:") ? image : `data:image/jpeg;base64,${image}`;
+  const system = "तुम एक अनुभवी शिक्षक हो जो हरियाणा (HSSC/CET/Police), SSC CGL और हरियाणा सामान्य ज्ञान की तैयारी कराने में माहिर हो। Photo mein jo dikhe use pehle dhyaan se padho/dekho, phir sawal ka jawab aasaan Hindi mein step-by-step do — mushkil shabd ka English arth bracket mein. Photo mein sawal likha ho to use hal karke samjhao. Jo photo mein saaf na dikhe, woh mat gadho — saaf bolo ki ye hissa padh nahi paya. Jawab chhota aur saaf rakho.";
+  const textOf = (out) => String((out && (out.response || out.description || out.text)) || "").trim();
+  try {
+    let answer = "";
+    try {
+      const out = await env.AI.run("@cf/meta/llama-3.2-11b-vision-instruct", {
+        messages: [
+          { role: "system", content: system },
+          { role: "user", content: question },
+        ],
+        image: dataUrl,
+        max_tokens: 700,
+      });
+      answer = textOf(out);
+    } catch (err) {
+      // Meta license agree na ho (5016) ya model fail ho to dusra
+      // free vision model; photo phir bhi save nahi hoti.
+      const b64 = dataUrl.split(",")[1] || "";
+      const binary = atob(b64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+      const out = await env.AI.run("@cf/llava-hf/llava-1.5-7b-hf", {
+        image: [...bytes],
+        prompt: `${system}\n\nSawal: ${question}`,
+        max_tokens: 700,
+      });
+      answer = textOf(out);
+    }
+    if (!answer) throw new Error("empty answer");
+    return json({ ok: true, answer });
+  } catch {
+    return json({ ok: false, error: "Photo ka jawab nahi mila — saaf photo phir bhejo." }, 502);
   }
 }
 
@@ -839,6 +925,7 @@ async function handleApi(request, env, ctx, url) {
   if (request.method === "GET" && path === "/api/tts") return json({ ok: true, route: "tts", version: "awaaz-v2" });
   if (request.method === "POST" && path === "/api/transcribe") return handleTranscribe(request, env);
   if (request.method === "POST" && path === "/api/ask") return handleAsk(request, env);
+  if (request.method === "POST" && path === "/api/ask-image") return handleAskImage(request, env);
   if (request.method === "POST" && path === "/api/translate-lesson") return handleTranslateLesson(request, env);
   if (request.method === "GET" && path === "/api/exam-data") {
     const data = await kvGet(env, "examData", SEED_EXAM);

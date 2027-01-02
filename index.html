@@ -49,17 +49,20 @@
     CmRecognition.prototype.start = function () {
       var self = this;
       self._stopped = false; self._chunks = [];
-      navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+      navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } }).then(function (stream) {
         self._stream = stream;
         var mime = "";
         var candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/aac", ""];
         for (var i = 0; i < candidates.length; i++) {
           if (!candidates[i] || MediaRecorder.isTypeSupported(candidates[i])) { mime = candidates[i]; break; }
         }
-        var rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+        var recOpts = { audioBitsPerSecond: 64000 }; if (mime) recOpts.mimeType = mime;
+        var rec;
+        try { rec = new MediaRecorder(stream, recOpts); } catch (e) { rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream); }
         self._rec = rec;
         rec.ondataavailable = function (e) { if (e.data && e.data.size) self._chunks.push(e.data); };
         rec.onstop = function () { self._finish(); };
+        self._startedAt = Date.now();
         rec.start(250);
         if (self.onstart) self.onstart({});
         /* 30 second se zyada recording nahi. */
@@ -72,7 +75,17 @@
     };
     CmRecognition.prototype.stop = function () {
       if (this._timer) clearTimeout(this._timer);
-      if (this._rec && this._rec.state !== "inactive") { try { this._rec.stop(); } catch (e) { this._finish(); } }
+      var self = this;
+      if (!self._rec || self._rec.state === "inactive" || self._stopping) return;
+      self._stopping = true;
+      /* Band karne par aakhiri shabd na katein: 400ms aur record,
+         phir final chunk maang kar stop. */
+      setTimeout(function () {
+        try { if (self._rec && self._rec.state === "recording" && self._rec.requestData) self._rec.requestData(); } catch (e) {}
+        setTimeout(function () {
+          if (self._rec && self._rec.state !== "inactive") { try { self._rec.stop(); } catch (e) { self._finish(); } }
+        }, 60);
+      }, 400);
     };
     CmRecognition.prototype.abort = function () {
       this._stopped = true;
@@ -90,24 +103,59 @@
       if (self._stopped) return;
       var blob = new Blob(self._chunks, { type: (self._rec && self._rec.mimeType) || "audio/webm" });
       self._chunks = [];
-      if (!blob.size) {
+      var durationMs = self._startedAt ? Date.now() - self._startedAt : 0;
+      if (durationMs && durationMs < 700) {
         if (self.onerror) self.onerror({ error: "no-speech" });
         if (self.onend) self.onend({});
         return;
       }
+      if (!blob.size || blob.size < 1200) {
+        if (self.onerror) self.onerror({ error: "no-speech" });
+        if (self.onend) self.onend({});
+        return;
+      }
+      /* Box mein "Samajh raha hai…" dikhao taaki student ko pata
+         chale awaaz likhi ja rahi hai; asal text aate hi badal jayega. */
+      if (self.onresult) { try { self.onresult({ results: [[{ transcript: "Samajh raha hai…" }]] }); } catch (e) {} }
+      var clearInterim = function () {
+        try {
+          var els = document.querySelectorAll("textarea, input");
+          for (var i = 0; i < els.length; i++) {
+            if (els[i].value && els[i].value.indexOf("Samajh raha hai…") >= 0) {
+              var proto = els[i].tagName === "TEXTAREA" ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+              var setter = Object.getOwnPropertyDescriptor(proto, "value").set;
+              setter.call(els[i], els[i].value.replace(/\s*Samajh raha hai…/, ""));
+              els[i].dispatchEvent(new Event("input", { bubbles: true }));
+            }
+          }
+        } catch (e) {}
+      };
       var reader = new FileReader();
       reader.onload = function () {
         var b64 = String(reader.result || "").split(",")[1] || "";
-        fetch("/api/transcribe", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ audioBase64: b64, language: String(self.lang || "hi-IN").split("-")[0] })
-        }).then(function (r) { return r.json(); }).then(function (data) {
+        var payload = JSON.stringify({
+          audioBase64: b64,
+          language: String(self.lang || "hi-IN").split("-")[0],
+          durationMs: durationMs,
+          mimeType: blob.type || ""
+        });
+        var send = function () {
+          return fetch("/api/transcribe", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: payload
+          }).then(function (r) { return r.json(); });
+        };
+        send().catch(function () { return send(); }).then(function (data) {
           if (data && data.ok && data.text) {
             if (self.onresult) self.onresult({ results: [[{ transcript: data.text }]] });
-          } else if (self.onerror) self.onerror({ error: "network" });
+          } else {
+            clearInterim();
+            if (self.onerror) self.onerror({ error: data && data.error === "too-short" ? "no-speech" : "network" });
+          }
           if (self.onend) self.onend({});
         }).catch(function () {
+          clearInterim();
           if (self.onerror) self.onerror({ error: "network" });
           if (self.onend) self.onend({});
         });
@@ -125,13 +173,180 @@
 </script>
 
     <script>
+/* Ask AI camera (2027-01-02, Kapil): photo se sawal. Camera/Gallery
+   se photo, preview, Send par hi photo server jati hai, save nahi hoti. */
+(function () {
+  try {
+    function el(tag, cls, text) {
+      var e = document.createElement(tag);
+      if (cls) e.className = cls;
+      if (text != null) e.textContent = text;
+      return e;
+    }
+    function setInput(input, value) {
+      try {
+        var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+        setter.call(input, value);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      } catch (e) { input.value = value; }
+    }
+    function compress(file, done) {
+      var url = URL.createObjectURL(file);
+      var img = new Image();
+      img.onload = function () {
+        try {
+          var max = 1024;
+          var scale = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
+          var canvas = document.createElement("canvas");
+          canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+          canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+          canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+          URL.revokeObjectURL(url);
+          done(canvas.toDataURL("image/jpeg", 0.82));
+        } catch (e) { URL.revokeObjectURL(url); done(null); }
+      };
+      img.onerror = function () { URL.revokeObjectURL(url); done(null); };
+      img.src = url;
+    }
+    function setup(dialog) {
+      if (!dialog || dialog.dataset.cmCamera) return;
+      var form = dialog.querySelector("form");
+      var input = dialog.querySelector('input[aria-label="Write your question"]');
+      if (!form || !input) return;
+      dialog.dataset.cmCamera = "1";
+      var photoData = null;
+
+      var camBtn = el("button", "flex min-h-14 w-14 shrink-0 items-center justify-center rounded-full bg-[var(--surface)] text-2xl shadow-sm ring-2 ring-[var(--border)]", "📷");
+      camBtn.type = "button";
+      camBtn.setAttribute("aria-label", "Photo se sawal (Camera)");
+      form.insertBefore(camBtn, input);
+
+      var choice = el("div", "mb-2 hidden gap-2");
+      choice.style.display = "none";
+      var camPick = el("button", "min-h-12 flex-1 rounded-2xl bg-[var(--accent)] px-4 text-base font-bold text-[var(--on-accent)]", "📷 Camera se photo");
+      var galPick = el("button", "min-h-12 flex-1 rounded-2xl bg-[var(--surface)] px-4 text-base font-bold ring-1 ring-[var(--border)]", "🖼️ Gallery se photo");
+      camPick.type = "button"; galPick.type = "button";
+      choice.appendChild(camPick); choice.appendChild(galPick);
+      form.parentNode.insertBefore(choice, form);
+
+      var preview = el("div", "mb-2 hidden items-center gap-3 rounded-2xl bg-[var(--surface)] px-3 py-2 ring-1 ring-[var(--border)]");
+      preview.style.display = "none";
+      var thumb = el("img", "h-16 w-16 rounded-xl object-cover");
+      thumb.alt = "Chuni hui photo";
+      var pText = el("p", "flex-1 text-base font-semibold", "Photo taiyaar hai — sawal likho ya bolo, phir Send dabao.");
+      var removeBtn = el("button", "flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[var(--bad-soft)] text-xl font-bold text-[var(--bad)]", "✕");
+      removeBtn.type = "button";
+      removeBtn.setAttribute("aria-label", "Photo hatao");
+      preview.appendChild(thumb); preview.appendChild(pText); preview.appendChild(removeBtn);
+      form.parentNode.insertBefore(preview, form);
+
+      var answers = el("div", "space-y-3 px-5 pb-2");
+      form.parentNode.parentNode.insertBefore(answers, form.parentNode);
+
+      function makeInput(capture) {
+        var f = document.createElement("input");
+        f.type = "file";
+        f.accept = "image/*";
+        if (capture) f.setAttribute("capture", "environment");
+        f.style.display = "none";
+        f.addEventListener("change", function () {
+          var file = f.files && f.files[0];
+          f.value = "";
+          choice.style.display = "none";
+          if (!file) return;
+          compress(file, function (data) {
+            if (!data) { pText.textContent = "Photo padh nahi payi — dusri photo chuno."; preview.style.display = "flex"; return; }
+            photoData = data;
+            thumb.src = data;
+            pText.textContent = "Photo taiyaar hai — sawal likho ya bolo, phir Send dabao.";
+            preview.style.display = "flex";
+            if (!input.value.trim()) setInput(input, "Is photo mein kya hai, samjhao");
+            input.focus();
+          });
+        });
+        dialog.appendChild(f);
+        return f;
+      }
+      var camInput = makeInput(true);
+      var galInput = makeInput(false);
+      camBtn.addEventListener("click", function () {
+        choice.style.display = choice.style.display === "none" ? "flex" : "none";
+      });
+      camPick.addEventListener("click", function () { camInput.click(); });
+      galPick.addEventListener("click", function () { galInput.click(); });
+      removeBtn.addEventListener("click", function () {
+        photoData = null;
+        preview.style.display = "none";
+        if (input.value.trim() === "Is photo mein kya hai, samjhao") setInput(input, "");
+      });
+
+      function bubble(user, text, imgData) {
+        var b = el("div", "rounded-2xl px-4 py-3 text-lg leading-relaxed whitespace-pre-wrap " +
+          (user ? "ml-8 bg-[var(--accent-soft)]" : "mr-4 bg-[var(--surface)] ring-1 ring-[var(--border)]"));
+        if (imgData) {
+          var im = el("img", "mb-2 max-h-56 w-full rounded-xl object-cover");
+          im.src = imgData; im.alt = "Bheji hui photo";
+          b.appendChild(im);
+        }
+        b.appendChild(document.createTextNode(text));
+        answers.appendChild(b);
+        b.scrollIntoView({ behavior: "smooth", block: "end" });
+        return b;
+      }
+
+      form.addEventListener("submit", function (ev) {
+        if (!photoData) return;
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        ev.stopPropagation();
+        var question = input.value.trim() || "Is photo mein kya hai, samjhao";
+        var imgData = photoData;
+        photoData = null;
+        preview.style.display = "none";
+        setInput(input, "");
+        bubble(true, question, imgData);
+        var thinking = bubble(false, "🦉 Photo dekh raha hai…");
+        fetch("/api/ask-image", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ imageBase64: imgData, question: question })
+        }).then(function (r) { return r.json(); }).then(function (data) {
+          if (data && data.ok && data.answer) {
+            thinking.textContent = "";
+            thinking.appendChild(document.createTextNode(data.answer));
+            var listen = el("button", "mt-3 block min-h-11 rounded-full bg-[var(--accent-soft)] px-4 text-base font-bold", "🔊 Suno");
+            listen.type = "button";
+            listen.addEventListener("click", function () {
+              window.dispatchEvent(new CustomEvent("sj-speak", { detail: data.answer }));
+            });
+            thinking.appendChild(listen);
+          } else {
+            thinking.textContent = (data && data.error) || "Photo ka jawab nahi mila — ek baar phir bhejo.";
+          }
+          thinking.scrollIntoView({ behavior: "smooth", block: "end" });
+        }).catch(function () {
+          thinking.textContent = "Internet jud nahi paya — photo phir bhejo.";
+        });
+      }, true);
+    }
+    function scan() {
+      var dialogs = document.querySelectorAll('[role="dialog"][aria-label="Ask AI"]');
+      for (var i = 0; i < dialogs.length; i++) setup(dialogs[i]);
+    }
+    new MutationObserver(scan).observe(document.documentElement, { childList: true, subtree: true });
+    scan();
+  } catch (e) { /* camera na lage to Ask AI waisa hi chalega */ }
+})();
+</script>
+
+    <script>
 /* Competition Master teacher awaaz fix v2 (2027-01-02):
    App ka watchdog 3 second mein onstart na mile to awaaz band kar
    deta tha, aur purana fallback 3.5-4s baad shuru hota tha — isliye
    fallback kabhi chalta hi nahi tha. Ab Android app mein pehle
    phone ka native TTS, saath mein server awaaz pehle se mangwa kar
    taiyaar, 1.4s mein phone awaaz na aaye to server awaaz turant.
-   Neeche status line + "Awaaz test karo" button bhi hai. */
+   Koi status bar/button nahi (Kapil 2027-01-02: achha nahi lag raha). */
 (function () {
   try {
     var nativeSynth = ("speechSynthesis" in window) ? window.speechSynthesis : null;
@@ -172,13 +387,9 @@
     var LANGS = ["hi-IN","pa-IN","en-IN","mr-IN","bn-IN","gu-IN","ur-IN","ta-IN","te-IN","kn-IN","ml-IN","or-IN","as-IN"];
     var queue = [], current = null, paused = false, seq = 0;
     var androidWaiters = {};
-    var statusMsg = "Awaaz: taiyaar";
-    var bar = null, statusEl = null, showUntil = 0;
-    function setStatus(m) {
-      statusMsg = m; showUntil = Date.now() + 15000;
-      if (statusEl) statusEl.textContent = m;
-      if (bar) bar.style.display = "flex";
-    }
+    /* Status bar/button hata diya (Kapil: achha nahi lag raha).
+       setStatus ab chup rehta hai, awaaz route waise hi chalta hai. */
+    function setStatus(m) { window.__cmLastAwaazStatus = m; }
     window.__cmAwaazStatus = setStatus;
     /* Purane crash screen se bina-awaaz mode mein fase user ke liye
        ek baar auto-clear (2027-01-02: Kapil ka lecture khula par
@@ -189,50 +400,9 @@
           localStorage.getItem("cm-voice-off-fix-v2") !== "1") {
         localStorage.removeItem("cm-voice-off");
         localStorage.setItem("cm-voice-off-fix-v2", "1");
-        setStatus("Awaaz chalu kar di hai — 🔊 Awaaz test karo dabao");
+        setStatus("Awaaz chalu kar di hai");
       }
     } catch (e) {}
-    function ensureBar() {
-      if (bar || !document.body) return;
-      bar = document.createElement("div");
-      bar.id = "cm-awaaz-bar";
-      bar.style.cssText = "position:fixed;left:10px;right:10px;bottom:74px;z-index:99999;display:none;align-items:center;gap:8px;background:rgba(20,24,40,.94);color:#fff;border-radius:14px;padding:8px 10px;font:600 13px system-ui,sans-serif;box-shadow:0 4px 18px rgba(0,0,0,.35)";
-      statusEl = document.createElement("span");
-      statusEl.style.cssText = "flex:1;line-height:1.35";
-      statusEl.textContent = statusMsg;
-      var btn = document.createElement("button");
-      btn.textContent = "🔊 Awaaz test karo";
-      btn.style.cssText = "background:#22c55e;color:#fff;border:0;border-radius:999px;padding:8px 12px;font:700 13px system-ui,sans-serif;white-space:nowrap";
-      btn.onclick = function () {
-        /* Test dabana matlab user awaaz chahta hai: bina-awaaz mode
-           pehle band karo, warna speak() test ko bhi caption mode
-           mein daal deta tha aur mode kabhi band hi nahi hota tha. */
-        try {
-          localStorage.removeItem("cm-voice-off");
-          localStorage.setItem("cm-voice-off-fix-v2", "1");
-        } catch (e) {}
-        var extra = "";
-        try { if (window.AndroidTTS && window.AndroidTTS.status) extra = " (" + window.AndroidTTS.status() + ")"; } catch (e) {}
-        setStatus("Awaaz chalu kar di hai, test chal raha hai…" + extra);
-        var u = new SpeechSynthesisUtterance("नमस्ते, मैं आपका शिक्षक हूँ। आवाज़ आ रही है।");
-        u.lang = "hi-IN"; u.rate = 1; u.__cmForceSpeak = true;
-        u.onstart = function () { setStatus("✅ Awaaz test: awaaz aa rahi hai" + extra); };
-        u.onend = function () { setStatus("✅ Awaaz test poora hua — ab lecture chalao, awaaz aani chahiye. Na aaye to lecture band karke dobara kholo." + extra); };
-        u.onerror = function (e) { setStatus("❌ Awaaz test fail: " + ((e && e.error) || "unknown") + extra); };
-        synth.speak(u);
-      };
-      bar.appendChild(statusEl); bar.appendChild(btn);
-      document.body.appendChild(bar);
-    }
-    setInterval(function () {
-      try { ensureBar(); } catch (e) { return; }
-      try {
-      if (!bar) return;
-      var t = (document.body && document.body.innerText) || "";
-      var teacherPage = t.indexOf("Stream on TV") >= 0 || t.indexOf("board par step-by-step") >= 0;
-      bar.style.display = (teacherPage || Date.now() < showUntil) ? "flex" : "none";
-      } catch (e) {}
-    }, 900);
     window.__cmTtsEvent = function (id, type) {
       var w = androidWaiters[id];
       if (!w) return;
@@ -431,6 +601,64 @@
     try {
       Object.defineProperty(window, "speechSynthesis", { value: synth, configurable: true });
     } catch (e) { try { window.speechSynthesis = synth; } catch (e2) {} }
+    /* Kapil 2027-01-02: Awaaz test teacher page par achha nahi laga,
+       Settings mein rakho. Settings page (h1 "⚙️ Settings") dikhte hi
+       ek card jodo; dusre page par kabhi nahi, duplicate kabhi nahi. */
+    function cmSettingsCard() {
+      try {
+        if (document.getElementById("cm-awaaz-settings")) return;
+        var heads = document.querySelectorAll("h1"), h = null;
+        for (var i = 0; i < heads.length; i++) {
+          var t = (heads[i].textContent || "").trim();
+          if (t === "\u2699\uFE0F Settings" || t === "Settings") { h = heads[i]; break; }
+        }
+        if (!h || !h.parentNode) return;
+        var card = document.createElement("div");
+        card.id = "cm-awaaz-settings";
+        card.style.cssText = "margin-top:20px;border-radius:24px;background:var(--surface,#fff);padding:20px;box-shadow:inset 0 0 0 1px var(--border,#ddd)";
+        var title = document.createElement("h2");
+        title.textContent = "\uD83D\uDD0A Teacher Awaaz";
+        title.style.cssText = "font-size:24px;font-weight:800;line-height:1.2;margin:0";
+        var desc = document.createElement("p");
+        desc.textContent = "Teacher ki awaaz aa rahi hai ya nahi, yahan check karo.";
+        desc.style.cssText = "margin:4px 0 0;font-size:16px;font-weight:600;color:var(--dim,#666)";
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = "\uD83D\uDD0A Awaaz test karo";
+        btn.setAttribute("aria-label", "Awaaz test karo");
+        btn.style.cssText = "margin-top:16px;min-height:56px;width:100%;border:0;border-radius:16px;background:var(--accent,#0b63e5);color:var(--on-accent,#fff);font-size:20px;font-weight:800;cursor:pointer";
+        var result = document.createElement("p");
+        result.setAttribute("role", "status");
+        result.style.cssText = "margin:10px 0 0;font-size:16px;font-weight:700;color:var(--dim,#666);display:none";
+        btn.onclick = function () {
+          try { localStorage.removeItem("cm-voice-off"); } catch (e) {}
+          result.style.display = "block";
+          result.textContent = "Awaaz test chal raha hai\u2026";
+          try { synth.cancel(); } catch (e) {}
+          var u = new window.SpeechSynthesisUtterance("Namaste, teacher ki awaaz aa rahi hai.");
+          u.lang = "hi-IN"; u.rate = 0.95; u.__cmForceSpeak = true;
+          u.onstart = function () { result.textContent = "\u2705 Awaaz aa rahi hai"; };
+          u.onend = function () { result.textContent = "\u2705 Awaaz test poora hua \u2014 teacher ki awaaz theek hai"; };
+          u.onerror = function (e) {
+            if (e && e.error === "canceled") return;
+            result.textContent = "\u274C Awaaz nahi aayi" + (window.__cmLastAwaazStatus ? " \u2014 " + window.__cmLastAwaazStatus : "");
+          };
+          synth.speak(u);
+        };
+        card.appendChild(title); card.appendChild(desc);
+        card.appendChild(btn); card.appendChild(result);
+        h.parentNode.insertBefore(card, h.nextSibling);
+      } catch (e) {}
+    }
+    try {
+      var cmObs = new MutationObserver(function () { cmSettingsCard(); });
+      var cmStartObs = function () {
+        cmSettingsCard();
+        if (document.body) cmObs.observe(document.body, { childList: true, subtree: true });
+      };
+      if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", cmStartObs);
+      else cmStartObs();
+    } catch (e) {}
     if (nativeSynth && "onvoiceschanged" in nativeSynth) {
       nativeSynth.onvoiceschanged = function () {
         try { if (synth.onvoiceschanged) synth.onvoiceschanged(); } catch (e) {}
