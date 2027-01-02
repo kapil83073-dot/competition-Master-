@@ -11,6 +11,12 @@ const GOOGLE_CLIENT_ID = "1001868508609-2kd9p4bqv8ej6mqt22cno035ekf0bt1m.apps.go
 const ASK_MODEL = "@cf/google/gemma-4-26b-a4b-it";
 const BOT_MODEL = "@cf/qwen/qwen3-30b-a3b-fp8";
 const FALLBACK_MODEL = "@cf/meta/llama-3.1-8b-instruct-fp8-fast";
+// Final batch (2027-01-03 QA): Ask AI 18-23s lagta tha (bada model +
+// 700 token). Roz ke sawal/photo-jawab tez model par, chhota jawab;
+// bada model sirf lesson-translate aur fallback ke liye.
+const FAST_MODEL = "@cf/meta/llama-3.1-8b-instruct-fp8-fast";
+const VISION_MODEL = "@cf/moondream/moondream3.1-9B-A2B";
+const VISION_FALLBACK_MODEL = "@cf/meta/llama-3.2-11b-vision-instruct";
 const ASK_DAILY_CAP = 450; // bot ke liye neurons bachakar
 const ASK_IP_DAILY_CAP = 40;
 
@@ -42,7 +48,15 @@ const STATUSES = ["form_open", "form_closed", "admit_card", "exam_soon", "exam_r
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" },
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      // App ke andar wala version (APK embedded, 2027-01-03) file://
+      // se API bulata hai; use jawab padhne do.
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Headers": "Content-Type, X-CM-App",
+      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    },
   });
 }
 function isOfficialUrl(url) {
@@ -76,7 +90,7 @@ async function kvPut(env, key, value) {
   try { await env.CM_KV.put(key, JSON.stringify(value)); return true; } catch { return false; }
 }
 
-async function aiText(env, model, system, user, maxTokens) {
+async function aiTextInfo(env, model, system, user, maxTokens, opts = {}) {
   if (!env.AI) throw new Error("AI binding nahi hai");
   const run = async (m) => {
     const out = await env.AI.run(m, {
@@ -85,16 +99,35 @@ async function aiText(env, model, system, user, maxTokens) {
         { role: "user", content: user },
       ],
       max_tokens: maxTokens,
-      temperature: 0.3,
+      temperature: typeof opts.temperature === "number" ? opts.temperature : 0.3,
     });
     const text = typeof out === "string" ? out : (out && (out.response || out.result)) || "";
     if (!text || !String(text).trim()) throw new Error("AI khali jawab");
-    return String(text).trim();
+    return { text: String(text).trim(), model: m };
   };
   try { return await run(model); } catch (e) {
-    if (model === FALLBACK_MODEL) throw e;
-    return run(FALLBACK_MODEL);
+    const fb = opts.fallbackModel || FALLBACK_MODEL;
+    if (!fb || model === fb) throw e;
+    return run(fb);
   }
+}
+async function aiText(env, model, system, user, maxTokens) {
+  return (await aiTextInfo(env, model, system, user, maxTokens)).text;
+}
+// Jawab Devanagari Hindi mein hai ya nahi (Roman Hindi bhi pakdo).
+function looksDevanagari(text) {
+  const t = String(text || "");
+  const dev = (t.match(/[\u0900-\u097F]/g) || []).length;
+  const latin = (t.match(/[A-Za-z]/g) || []).length;
+  return dev >= 10 && dev >= latin * 0.5;
+}
+async function toDevanagari(env, text, maxTokens) {
+  if (looksDevanagari(text)) return { text, model: null };
+  try {
+    return await aiTextInfo(env, FAST_MODEL,
+      "Convert the given answer into easy Hindi in Devanagari script only. Keep facts, numbers and options exactly the same; difficult words may keep English in brackets. Add nothing new. Output only the converted answer.",
+      text, maxTokens, { temperature: 0.1, fallbackModel: ASK_MODEL });
+  } catch { return { text, model: null }; }
 }
 function parseAiJson(text) {
   const start = text.indexOf("{");
@@ -296,6 +329,7 @@ async function handleDevVideoFile(request, env, id) {
     "Content-Type": entry.contentType || "video/mp4",
     "Accept-Ranges": "bytes",
     "Cache-Control": "public, max-age=3600",
+    "Access-Control-Allow-Origin": "*",
   };
   const range = request.headers.get("Range") || "";
   const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
@@ -353,13 +387,21 @@ async function handleTts(request, env) {
   const tl = TTS_LANGS[langKey];
   const chunks = ttsChunks(body.text);
   if (!tl || chunks.length === 0) return json({ ok: false, error: "Bhasha ya text sahi nahi hai." }, 400);
+  // Final batch: ek hi text ki awaaz Cache API se wapas do (dobara
+  // sunne par turant), aur chunks ek ke baad ek nahi — saath-saath
+  // (parallel) lao, kram (order) wahi rakho.
+  const cacheKey = new Request(
+    "https://cm-tts.local/" + (await hashClientKey(tl + "\n" + chunks.join("\n"))));
+  try {
+    const hit = await caches.default.match(cacheKey);
+    if (hit) return hit;
+  } catch { /* cache na mile to neeche banao */ }
   const day = new Date().toISOString().slice(0, 10);
   const ip = request.headers.get("CF-Connecting-IP") || "unknown";
   if (!(await bumpCounter(`tts-ip/${day}/${ip}`, 600))) {
     return json({ ok: false, error: "Aaj ki awaaz limit poori ho gayi — kal phir sunna." }, 429);
   }
-  const audios = [];
-  for (const chunk of chunks) {
+  const fetchChunk = async (chunk) => {
     const q = encodeURIComponent(chunk);
     const urls = [
       "https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=" + encodeURIComponent(tl) + "&q=" + q,
@@ -384,16 +426,24 @@ async function handleTts(request, env) {
         }
       } catch { lastStatus = -1; }
     }
-    if (!got) return json({ ok: false, error: "Awaaz nahi ban payi (upstream " + lastStatus + ") — thodi der baad phir koshish karo." }, 502);
-    audios.push(got);
+    if (!got) throw new Error("upstream " + lastStatus);
+    return got;
+  };
+  let audios;
+  try {
+    audios = await Promise.all(chunks.map(fetchChunk));
+  } catch (err) {
+    return json({ ok: false, error: "Awaaz nahi ban payi (" + String((err && err.message) || err).slice(0, 60) + ") — thodi der baad phir koshish karo." }, 502);
   }
   const total = audios.reduce((n, a) => n + a.length, 0);
   const out = new Uint8Array(total);
   let off = 0;
   for (const a of audios) { out.set(a, off); off += a.length; }
-  return new Response(out, {
-    headers: { "Content-Type": "audio/mpeg", "Cache-Control": "private, max-age=86400" },
+  const res = new Response(out, {
+    headers: { "Content-Type": "audio/mpeg", "Cache-Control": "public, max-age=604800" },
   });
+  try { await caches.default.put(cacheKey, res.clone()); } catch { /* cache optional hai */ }
+  return res;
 }
 
 
@@ -471,10 +521,11 @@ async function handleTranscribe(request, env) {
 // ---------------- Ask AI camera (photo se sawal) ----------------
 // Photo sirf jawab ke liye AI ko jati hai, KV mein save nahi hoti.
 async function handleAskImage(request, env) {
+  const t0 = Date.now();
   let body;
   try { body = await request.json(); } catch { return json({ ok: false, error: "Photo nahi mili — phir bhejo." }, 400); }
   const image = typeof body.imageBase64 === "string" ? body.imageBase64 : "";
-  const question = cleanText(body.question, 500) || "Is photo mein kya hai, samjhao";
+  const question = cleanText(body.question, 500);
   if (!image || image.length > 2500000) {
     return json({ ok: false, error: "Photo bahut badi hai — chhoti photo bhejo." }, 400);
   }
@@ -485,57 +536,167 @@ async function handleAskImage(request, env) {
     return json({ ok: false, error: "Aaj ki photo limit poori ho gayi — kal phir bhejo." }, 429);
   }
   const dataUrl = image.startsWith("data:") ? image : `data:image/jpeg;base64,${image}`;
-  const system = "तुम एक अनुभवी शिक्षक हो जो हरियाणा (HSSC/CET/Police), SSC CGL और हरियाणा सामान्य ज्ञान की तैयारी कराने में माहिर हो। Photo mein jo dikhe use pehle dhyaan se padho/dekho, phir sawal ka jawab aasaan Hindi mein step-by-step do — mushkil shabd ka English arth bracket mein. Photo mein sawal likha ho to use hal karke samjhao. Jo photo mein saaf na dikhe, woh mat gadho — saaf bolo ki ye hissa padh nahi paya. Jawab chhota aur saaf rakho.";
+  // Final batch (QA 2027-01-03): pehle vision model seedha jawab
+  // gadhta tha (hallucination, 20-37s). Ab OCR-FIRST: pehle photo ka
+  // likha hua chhote English prompt se bilkul vaisa hi utaaro, phir
+  // tez text model sirf usi transcript se Hindi jawab de. Transcript
+  // khaali ho to imaandari se saaf photo maango — jawab mat gado.
+  const ocrPrompt =
+    "Transcribe ALL text visible in this image exactly, line by line, " +
+    "in its original language and script. Include numbers, options " +
+    "(A/B/C/D), formulas and labels. Do NOT answer, solve, explain, " +
+    "translate or add anything. If there is no readable text but a " +
+    "diagram/figure, briefly list only the visible shapes and labels. " +
+    "If nothing is readable, reply with exactly: NO_TEXT";
   const textOf = (out) => String((out && (out.answer || out.response || out.description || out.text || out.caption)) || "").trim();
+  const usable = (t) => {
+    const clean = String(t || "").trim();
+    if (!clean || /^NO_TEXT\.?$/i.test(clean)) return "";
+    if (clean.replace(/\s+/g, "").length < 3) return "";
+    return clean.slice(0, 3000);
+  };
   const errors = [];
+  let transcript = "", ocrModel = "";
   try {
-    let answer = "";
-    // 1) Moondream 3.1 (2027-01-03): purana llava model Cloudflare ne
-    // 2026-11-20 ko band kar diya tha, isliye photo ka jawab nahi
-    // milta tha. Moondream query task: image data-URI + question.
+    const out = await env.AI.run(VISION_MODEL, {
+      task: "query", image: dataUrl, question: ocrPrompt,
+      reasoning: false, max_tokens: 400,
+    });
+    transcript = usable(textOf(out));
+    if (transcript) ocrModel = VISION_MODEL;
+  } catch (err) { errors.push("moondream:" + String((err && err.message) || err).slice(0, 120)); }
+  if (!transcript) {
     try {
-      const out = await env.AI.run("@cf/moondream/moondream3.1-9B-A2B", {
-        task: "query",
-        image: dataUrl,
-        question: `${system}\n\nSawal: ${question}\n\nPhoto mein likha hai to pehle woh padhkar batao, phir jawab do. Jawab aasaan Hindi (Devanagari) mein do.`,
-        reasoning: false,
-        max_tokens: 700,
+      try { await env.AI.run(VISION_FALLBACK_MODEL, { prompt: "agree" }); } catch { /* pehle se agree ho sakta hai */ }
+      const out = await env.AI.run(VISION_FALLBACK_MODEL, {
+        messages: [{ role: "user", content: ocrPrompt }],
+        image: dataUrl, max_tokens: 400, temperature: 0.1,
       });
-      answer = textOf(out);
-    } catch (err) { errors.push("moondream:" + String((err && err.message) || err).slice(0, 120)); }
-    // 2) Llama Vision fallback: pehle Meta license "agree" (5016),
-    // phir messages + image.
-    if (!answer) {
-      try {
-        try { await env.AI.run("@cf/meta/llama-3.2-11b-vision-instruct", { prompt: "agree" }); } catch { /* pehle se agree ho sakta hai */ }
-        const out = await env.AI.run("@cf/meta/llama-3.2-11b-vision-instruct", {
-          messages: [
-            { role: "system", content: system },
-            { role: "user", content: question },
-          ],
-          image: dataUrl,
-          max_tokens: 700,
-        });
-        answer = textOf(out);
-      } catch (err) { errors.push("llama-vision:" + String((err && err.message) || err).slice(0, 120)); }
-    }
-    if (!answer) throw new Error(errors.join(" | ") || "empty answer");
-    // Jawab Hindi mein na aaye to Hindi mein badal do.
-    if (!/[\u0900-\u097F]/.test(answer) && !/\b(hai|mein|ka|ki|ke|sawal|jawab|photo)\b/i.test(answer)) {
-      try {
-        answer = await aiText(env, ASK_MODEL,
-          "Tum ek Hindi teacher ho. Diye gaye jawab ko aasaan Hindi (Devanagari) mein badlo, mushkil shabd ka English arth bracket mein. Koi nayi baat mat jodo.",
-          answer, 700);
-      } catch { /* asal jawab hi rakho */ }
-    }
-    return json({ ok: true, answer });
+      transcript = usable(textOf(out));
+      if (transcript) ocrModel = VISION_FALLBACK_MODEL;
+    } catch (err) { errors.push("llama-vision:" + String((err && err.message) || err).slice(0, 120)); }
+  }
+  const ocrMs = Date.now() - t0;
+  if (!transcript) {
+    return json({
+      ok: false,
+      error: "Photo mein likha saaf padh nahi paya — roshni mein seedhi aur paas se photo lekar phir bhejo, ya sawal likh/bol kar poochho.",
+      model: ocrModel || VISION_MODEL, ocrModel: ocrModel || VISION_MODEL,
+      transcript: "", timingMs: { ocr: ocrMs, total: Date.now() - t0 },
+      detail: errors.join(" | ").slice(0, 200),
+    }, 422);
+  }
+  try {
+    const ask = question || "Photo mein diye sawal ka jawab samjhao";
+    const made = await aiTextInfo(env, FAST_MODEL,
+      "तुम हरियाणा (HSSC/CET/Police) और SSC के अनुभवी शिक्षक हो। " +
+      "नीचे photo से पढ़ा गया text (transcript) है — जवाब सिर्फ़ उसी पर आधारित रखो, " +
+      "transcript में जो नहीं है वह मत गढ़ो। Options हों तो पहले सही option एक पंक्ति में, " +
+      "फिर छोटे चरणों में हल, अंत में '⚡ छोटी तरकीब (Short Trick):'। " +
+      "आसान हिंदी (Devanagari) में जवाब दो, मुश्किल शब्द का English अर्थ कोष्ठक में। " +
+      "गणना जाँचकर लिखो। जो पक्का न हो, साफ़ कहो कि पक्का नहीं है — अंदाज़ा मत लगाओ।",
+      `Photo se padha gaya text:\n${transcript}\n\nविद्यार्थी का सवाल: ${ask}`,
+      300, { temperature: 0.2, fallbackModel: ASK_MODEL });
+    // Roman Hindi / English jawab aaye to Devanagari mein badlo.
+    const conv = await toDevanagari(env, made.text, 300);
+    return json({
+      ok: true, answer: conv.text.slice(0, 4000),
+      model: made.model, ocrModel, transcript: transcript.slice(0, 1200),
+      timingMs: { ocr: ocrMs, total: Date.now() - t0 },
+    });
   } catch (err) {
-    return json({ ok: false, error: "Photo ka jawab nahi mila — saaf photo phir bhejo. (" + String((err && err.message) || err).slice(0, 160) + ")" }, 502);
+    return json({
+      ok: false,
+      error: "Photo padh liya, par jawab nahi ban paya — ek baar phir Send dabao.",
+      ocrModel, transcript: transcript.slice(0, 1200),
+      timingMs: { ocr: ocrMs, total: Date.now() - t0 },
+      detail: String((err && err.message) || err).slice(0, 160),
+    }, 502);
   }
 }
 
 // ---------------- Ask AI ----------------
+
+// ---- Freak-type fact-check (Kapil 2027-01-03): Ask AI ki jaankari
+// trusted internet sources se check karke. Source jawab mein nahi
+// dikhta, sirf sahi jaankari. Sarkari/official sabse upar, phir
+// Britannica/Wikipedia, phir bharosemand news.
+const CM_TRUSTED_NEWS=["bbc.com","bbc.co.uk","reuters.com","apnews.com","thehindu.com","indianexpress.com","ptinews.com","ndtv.com","timesofindia.indiatimes.com","hindustantimes.com","amarujala.com","jagran.com","bhaskar.com","pib.gov.in"];
+function cmHost(url){try{return new URL(String(url||"")).hostname.toLowerCase().replace(/^www\./,"");}catch{return "";}}
+function cmTrustedScore(url){const h=cmHost(url);if(!h)return 0;
+  if(/(^|\.)(gov\.in|nic\.in|gov|mil)$/.test(h))return 100;
+  if(["who.int","un.org","unesco.org","worldbank.org","imf.org"].some(d=>h===d||h.endsWith("."+d)))return 95;
+  if(h.endsWith(".edu")||h.endsWith(".ac.in")||h.includes("britannica.com"))return 85;
+  if(h.endsWith("wikipedia.org"))return 75;
+  if(CM_TRUSTED_NEWS.some(d=>h===d||h.endsWith("."+d)))return 65;
+  if(h.endsWith(".org"))return 40;return 15;}
+function cmDecode(t){return String(t||"").replace(/&amp;/g,"&").replace(/&quot;/g,'"').replace(/&#39;|&apos;/g,"'").replace(/&lt;/g,"<").replace(/&gt;/g,">").replace(/&nbsp;/g," ");}
+function cmStrip(t){return cmDecode(String(t||"").replace(/<[^>]+>/g," ")).replace(/\s+/g," ").trim();}
+async function cmFetchText(url,ms=2500){try{const c=new AbortController();const t=setTimeout(()=>c.abort(),ms);
+  const r=await fetch(url,{signal:c.signal,headers:{"User-Agent":"Mozilla/5.0 (compatible; CompetitionMaster/1.0)"}});clearTimeout(t);
+  if(!r.ok)return "";return (await r.text()).slice(0,400000);}catch{return "";}}
+async function cmFetchJson(url,ms=2500){const t=await cmFetchText(url,ms);try{return t?JSON.parse(t):null;}catch{return null;}}
+function cmExtractDate(t){const m=String(t||"").match(/\b(20\d{2})[-/](0?[1-9]|1[0-2])[-/](0?[1-9]|[12]\d|3[01])\b/)||String(t||"").match(/\b(0?[1-9]|[12]\d|3[01])\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+(20\d{2})\b/i);return m?m[0]:"";}
+const CM_HINDI_MAP={"हरियाणा":"Haryana","भारत":"India","राज्य":"state","पशु":"animal","पक्षी":"bird","फूल":"flower","वृक्ष":"tree","पेड़":"tree","नृत्य":"dance","खेल":"sport","राजधानी":"capital","मुख्यमंत्री":"chief minister","राज्यपाल":"governor","राष्ट्रपति":"president","प्रधानमंत्री":"prime minister","पहला":"first","पहले":"first","पहली":"first","वर्तमान":"current","जिला":"district","ज़िला":"district","नदी":"river","जनसंख्या":"population","क्षेत्रफल":"area","स्थापना":"founded","गठन":"formation","इतिहास":"history","परीक्षा":"exam","भर्ती":"recruitment","योजना":"scheme","सरकार":"government","कौन":"who","कब":"when","कहाँ":"where","क्या":"what","कितने":"how many","कितना":"how much","बताओ":"", "है":"","हैं":"","का":"","की":"","के":"","में":"","पर":"","से":"","और":"and","haryana":"Haryana","bharat":"India","rajya":"state","pashu":"animal","pakshi":"bird","phool":"flower","ped":"tree","nritya":"dance","khel":"sport","rajdhani":"capital","mukhyamantri":"chief minister","rajyapal":"governor","rashtrapati":"president","pradhanmantri":"prime minister","pehla":"first","pehle":"first","vartaman":"current","jila":"district","nadi":"river","jansankhya":"population","kshetrafal":"area","sthapna":"founded","gathan":"formation","itihas":"history","pariksha":"exam","bharti":"recruitment","yojana":"scheme","sarkar":"government","kaun":"who","kab":"when","kahan":"where","kya":"","kitne":"how many","kitna":"how much","batao":"","hai":"","hain":"","ka":"","ki":"","ke":"","mein":"","par":"","se":"","aur":"and"};
+function cmSearchQuery(q){return String(q||"").replace(/[?!.।,;:"'()[\]{}]/g," ").split(/\s+/).map(w=>CM_HINDI_MAP[w]!==undefined?CM_HINDI_MAP[w]:(CM_HINDI_MAP[w.toLowerCase()]!==undefined?CM_HINDI_MAP[w.toLowerCase()]:w)).filter(Boolean).join(" ").replace(/\s+/g," ").trim().slice(0,200);}
+function cmParseBrave(html){const out=[];const re=/<a[^>]+href="(https?:\/\/[^"]+)"[^>]*>[\s\S]{0,3500}?search-snippet-title[^>]*title="([^"]+)"[\s\S]{0,900}?class="content[^"]*"[^>]*>([\s\S]*?)<\/div>/g;let m;
+  while((m=re.exec(String(html||"")))&&out.length<6){const url=cmDecode(m[1]);if(/brave\.com/.test(cmHost(url)))continue;
+  const title=cmStrip(m[2]),snippet=cmStrip(m[3]);if(title&&snippet)out.push({title,snippet,url,date:cmExtractDate(snippet)});}return out;}
+function cmParseDuck(html){const out=[];const re=/class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>[\s\S]*?class="result__snippet"[^>]*>([\s\S]*?)<\/a>/g;let m;
+  while((m=re.exec(String(html||"")))&&out.length<5){let url=cmDecode(m[1]);const u=url.match(/[?&]uddg=([^&]+)/);
+  if(u){try{url=decodeURIComponent(u[1]);}catch{}}if(url.startsWith("//"))url="https:"+url;
+  const title=cmStrip(m[2]),snippet=cmStrip(m[3]);if(title&&snippet)out.push({title,snippet,url,date:cmExtractDate(snippet)});}return out;}
+function cmWiki(data,code){const out=[];if(data&&data.query&&data.query.pages){
+  for(const page of Object.values(data.query.pages).sort((a,b)=>(a.index||0)-(b.index||0)).slice(0,3)){
+  if(page&&page.title&&page.extract)out.push({title:page.title,snippet:String(page.extract).replace(/\s+/g," ").trim().slice(0,700),
+  url:`https://${code}.wikipedia.org/wiki/${encodeURIComponent(page.title.replace(/ /g,"_"))}`,date:""});}}return out;}
+async function cmPageEvidence(url){const html=await cmFetchText(url,2500);if(!html)return "";
+  const clean=html.replace(/<script[\s\S]*?<\/script>/gi," ").replace(/<style[\s\S]*?<\/style>/gi," ")
+  .replace(/<nav[\s\S]*?<\/nav>/gi," ").replace(/<header[\s\S]*?<\/header>/gi," ").replace(/<footer[\s\S]*?<\/footer>/gi," ");
+  const paras=[...clean.matchAll(/<p[^>]*>([\s\S]*?)<\/p>/gi)].map(m=>cmStrip(m[1])).filter(t=>t.length>60);
+  return (paras.slice(0,4).join(" ")||cmStrip(clean)).slice(0,1100);}
+async function trustedFactSearch(question){
+  const primary=cmSearchQuery(question);if(!primary)return{results:[]};
+  const trusted=`${primary} (site:gov.in OR site:nic.in OR site:britannica.com)`;
+  const wiki=(code,q)=>`https://${code}.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(q)}&gsrlimit=3&gsrnamespace=0&prop=extracts&exintro=1&explaintext=1&exchars=700&exlimit=3&redirects=1&format=json&origin=*`;
+  const [brave,braveT,duck,duckT,wikiEn,wikiHi]=await Promise.all([
+    cmFetchText(`https://search.brave.com/search?q=${encodeURIComponent(primary)}&source=web`,2800),
+    cmFetchText(`https://search.brave.com/search?q=${encodeURIComponent(trusted)}&source=web`,2800),
+    cmFetchText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(primary)}&kl=in-en`,2500),
+    cmFetchText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(trusted)}&kl=in-en`,2500),
+    cmFetchJson(wiki("en",primary)),cmFetchJson(wiki("hi",question))]);
+  const collected=[...cmParseBrave(braveT),...cmParseBrave(brave),...cmParseDuck(duckT),...cmParseDuck(duck),...cmWiki(wikiEn,"en"),...cmWiki(wikiHi,"hi")];
+  const tokens=primary.toLowerCase().split(/\s+/).filter(w=>w.length>2);
+  const scored=collected.map(item=>{const hay=`${item.title} ${item.snippet}`.toLowerCase();
+    const rel=tokens.reduce((n,t)=>n+(hay.includes(t)?1:0),0);
+    return{item,score:rel*20+cmTrustedScore(item.url)};}).sort((a,b)=>b.score-a.score);
+  const seen=new Set(),results=[];
+  for(const{item}of scored){const key=item.title.toLowerCase()+"|"+item.snippet.slice(0,80).toLowerCase();
+    if(seen.has(key))continue;seen.add(key);
+    results.push({...item,snippet:item.snippet.replace(/\s+/g," ").trim().slice(0,700)});
+    if(results.length>=6)break;}
+  // Sabse trusted 2 page kholkar asal text — sirf snippet nahi.
+  const top=results.filter(r=>r.url&&cmTrustedScore(r.url)>=65&&!cmHost(r.url).endsWith("wikipedia.org")).slice(0,2);
+  await Promise.all(top.map(async r=>{const ev=await cmPageEvidence(r.url);
+    if(ev&&ev.length>r.snippet.length){r.snippet=ev.slice(0,900);r.date=r.date||cmExtractDate(ev);}}));
+  return{results};}
+function cmFactBlock(found){
+  const today=new Date().toLocaleDateString("en-IN",{timeZone:"Asia/Kolkata",day:"numeric",month:"long",year:"numeric"});
+  if(found&&found.results&&found.results.length){
+    const lines=found.results.slice(0,5).map((r,i)=>`${i+1}. [${cmHost(r.url)||"internet"}${r.date?", "+r.date:""}] ${r.title} — ${String(r.snippet).slice(0,650)}`).join("\n");
+    return `\n\nFACT-CHECKED INTERNET INFORMATION (aaj ${today}). Neeche trusted sources (sarkari/official, Britannica, Wikipedia, bharosemand news) se check ki gayi jaankari hai. Jawab SIRF isi jaankari aur upar diye pakke tathyon se do; isse bahar ka naam/date/number mat banao. Sources alag baat kahen to saaf kaho jaankari mein farak hai aur sarkari/official wali baat rakho. Taaza baat ho to date batao. Jawab mein source ka naam, URL ya source list MAT likho — sirf saaf jawab, exam style chhote Hindi points mein. Jitne sawal/points mange hon bilkul utne hi numbered do.\n${lines}`;}
+  return `\n\nTrusted internet sources par pakki jaankari nahi mili (aaj ${today}). Andaza bilkul mat lagao, galat naam/date/number mat banao. Upar pakke tathyon mein jawab ho to wahi do, warna saaf chhota kaho: pakki jaankari nahi mili, sawal thoda saaf karke poochho. Source list mat likho.`;}
+function cmNeedsFactCheck(question,context,knownAnswer,englishSubject){
+  if(knownAnswer)return false;
+  const q=String(question||"");
+  if(/^\s*(hi|hello|namaste|thanks|dhanyavaad|धन्यवाद)\b/i.test(q))return false;
+  // Ganit/reasoning hisaab aur English grammar: search nahi, hal karo.
+  if(!context&&/[0-9]/.test(q)&&/(%|\+|-|\*|\/|×|÷|=|pratishat|प्रतिशत|byaaj|ब्याज|labh|लाभ|hani|हानि|ausat|औसत|anupaat|अनुपात)/i.test(q))return false;
+  if(englishSubject&&/(grammar|tense|synonym|antonym|spelling|preposition|article|voice|narration)/i.test(q))return false;
+  return true;}
+
 async function handleAsk(request, env) {
+  const t0 = Date.now();
   let body;
   try { body = await request.json(); } catch { return json({ ok: false, error: "Question not received — please try again." }); }
   const question = cleanText(body.question, 1500);
@@ -554,30 +715,48 @@ async function handleAsk(request, env) {
   const options = Array.isArray(body.options) ? body.options.slice(0, 6).map((o) => cleanText(o, 200)) : [];
   const knownAnswer = cleanText(body.knownAnswer, 500);
   const chapter = cleanText(body.chapter, 200);
-  // Floating Ask AI: student jis page/topic par hai, uska context apne
-  // aap aata hai taaki AI usi confusion ko samjhaye.
   const context = cleanText(body.context, 1200);
   const englishSubject = cleanText(body.subject, 60) === "english";
+  // Final batch (QA 2027-01-03): galat tathya (Haryana rajya pashu
+  // "bhainsa"; sahi kaala hiran) + 18-23s. Ab: tez model, ~350 token,
+  // chhota prompt, jaane-pehchane Haryana tathya guard, aur "pakka na
+  // ho to bolo, gado mat" wala sakht niyam.
+  const wantsHaryanaFacts = /haryana|हरियाणा|राज्य|state (animal|bird|flower|tree|dance|sport)|पशु|पक्षी|राजधानी|capital/i
+    .test(question + " " + chapter + " " + context);
+  const factsGuard = wantsHaryanaFacts
+    ? "पक्के हरियाणा तथ्य (इनसे अलग मत लिखो): राज्य पशु = काला हिरण (Blackbuck); राज्य पक्षी = काला तीतर (Black Francolin); राज्य फूल = कमल (Lotus); राज्य वृक्ष = पीपल (Peepal); राज्य नृत्य = सांग (Saang); राज्य खेल = कुश्ती (Wrestling); राजधानी = चंडीगढ़; गठन = 1 नवंबर 1966; पहले मुख्यमंत्री = भगवत दयाल शर्मा; ज़िले = 23 (हांसी 23वाँ ज़िला, 22 दिसंबर 2025 को अधिसूचित)।"
+    : "";
+  const factCheck = cmNeedsFactCheck(question, context, knownAnswer, englishSubject);
+  const found = factCheck ? await trustedFactSearch(question + (chapter ? " " + chapter : "")) : null;
   const system = [
-    "तुम एक अनुभवी शिक्षक हो जो हरियाणा (HSSC/CET/Police), SSC CGL और हरियाणा सामान्य ज्ञान की तैयारी कराने में माहिर हो।",
+    "तुम हरियाणा (HSSC/CET/Police), SSC CGL और हरियाणा GK के अनुभवी शिक्षक हो।",
     englishSubject
-      ? "विद्यार्थी अंग्रेज़ी (English) विषय पढ़ रहा है — जवाब आसान अंग्रेज़ी (Easy English) में दो, छोटे चरणों में, उदाहरण के साथ। मुश्किल अंग्रेज़ी शब्द का हिंदी अर्थ कोष्ठक में दे सकते हो।"
-      : "प्रश्न को आसान हिंदी में चरण-दर-चरण समझाओ — मुख्य भाषा हिंदी, मुश्किल शब्द का अंग्रेज़ी अर्थ कोष्ठक में, जैसे प्रतिशत (Percentage)।",
+      ? "Answer in easy English, short steps, with an example. Difficult English words may get Hindi meaning in brackets."
+      : "आसान हिंदी (Devanagari) में जवाब दो, मुश्किल शब्द का English अर्थ कोष्ठक में, जैसे प्रतिशत (Percentage)।",
     context
-      ? "विद्यार्थी ने इस page पर Ask AI दबाया है — उसे इसी page/topic में confusion है। ढंग: इस विषय को कहानी की तरह शुरू से अंत तक समझाओ — कैसे शुरुआत हुई, फिर क्या-क्या हुआ, कैसे अंत हुआ — बहते हुए paragraphs में, point-wise नहीं। 'परीक्षा के हिसाब से यह महत्वपूर्ण है' जैसी बातें बिल्कुल मत जोड़ो। सबसे अंत में अलग से '📝 सारांश (Summary):' लिखकर छोटे-छोटे points में सारांश दो और उसी में '⚡ छोटी तरकीब (Short Trick):' भी रखो। अंत में एक छोटी पंक्ति में पूछो कि और कोई confusion हो तो mic दबाकर बोलकर या लिखकर पूछे।"
-      : "ढंग: पहले सही उत्तर एक पंक्ति में, फिर छोटे चरणों में हल, अंत में '⚡ छोटी तरकीब (Short Trick):' से तेज़ तरीका।",
-    "जवाब छोटा और साफ़ रखो। गणना जाँचकर लिखो, गलत उत्तर बिल्कुल नहीं। जो पक्का न हो, वह मत गढ़ो।",
-  ].join("\n");
+      ? "विद्यार्थी इसी page/topic पर है। विषय को कहानी की तरह बहते paragraphs में समझाओ, point-wise नहीं, 'परीक्षा में महत्वपूर्ण' जैसी बातें नहीं। अंत में '📝 सारांश (Summary):' छोटे points में और उसी में '⚡ छोटी तरकीब (Short Trick):'। आख़िर में एक पंक्ति: और confusion हो तो mic दबाकर या लिखकर पूछो।"
+      : "पहले सही उत्तर एक पंक्ति में, फिर छोटे चरणों में हल, अंत में '⚡ छोटी तरकीब (Short Trick):'।",
+    factsGuard,
+    factCheck ? cmFactBlock(found) : "",
+    "सख़्त नियम: जवाब छोटा रखो। गणना जाँचकर लिखो। आम GK (राज्य पशु/पक्षी, राजधानी, पहला/सबसे बड़ा) में ख़ास ध्यान दो। जो पक्का न हो, साफ़ कहो 'यह पक्का नहीं है' — अंदाज़ा या गढ़ा हुआ तथ्य बिल्कुल नहीं।",
+  ].filter(Boolean).join("\n");
   const user = [
-    context ? `विद्यार्थी अभी app के इस page पर है: ${context}` : "",
+    context ? `Page/topic: ${context}` : "",
     chapter ? `अध्याय: ${chapter}` : "",
     `प्रश्न: ${question}`,
     options.length ? `विकल्प: ${options.map((o, i) => `${"ABCD"[i] || i + 1}. ${o}`).join("  ")}` : "",
-    knownAnswer ? `सही उत्तर (जाँचा हुआ): ${knownAnswer} — हल इसी उत्तर तक पहुँचना चाहिए, इसे बदलो मत।` : "",
+    knownAnswer ? `सही उत्तर (जाँचा हुआ): ${knownAnswer} — हल इसी तक पहुँचे, बदलो मत।` : "",
   ].filter(Boolean).join("\n");
   try {
-    const answer = await aiText(env, ASK_MODEL, system, user, 700);
-    return json({ ok: true, answer: answer.slice(0, 6000) });
+    // Topic-kahani (context) ko thoda zyada token, roz ka sawal ~350.
+    const made = await aiTextInfo(env, FAST_MODEL, system, user,
+      context ? 550 : 350, { temperature: factCheck ? 0.15 : 0.2, fallbackModel: ASK_MODEL });
+    let answer = made.text;
+    if (!englishSubject) answer = (await toDevanagari(env, answer, 350)).text;
+    return json({
+      ok: true, answer: answer.slice(0, 6000), model: made.model,
+      timingMs: { total: Date.now() - t0 },
+    });
   } catch {
     return json({ ok: false, error: "AI could not answer — today's free limit may be complete, please try again tomorrow morning." });
   }
@@ -918,6 +1097,9 @@ async function handleGoogleLogin(request) {
 
 // ---------------- API ----------------
 function originAllowed(request) {
+  // APK ke andar embedded app (2027-01-03): Origin "null" aata hai,
+  // app apna X-CM-App header bhejta hai. Quota caps waise hi rahenge.
+  if (request.headers.get("X-CM-App")) return true;
   const origin = request.headers.get("Origin");
   // Browser POST par Origin hamesha bhejta hai; bina Origin wala
   // quota khane wala request roko.
@@ -932,8 +1114,9 @@ function originAllowed(request) {
 async function handleApi(request, env, ctx, url) {
   const path = url.pathname;
   if (request.method === "GET" && path === "/api/health") {
-    return json({ ok: true, ai: !!env.AI, kv: !!env.CM_KV, googleLogin: true, server: "competition-master-free" });
+    return json({ ok: true, ai: !!env.AI, kv: !!env.CM_KV, googleLogin: true, server: "competition-master-free", version: "cm-2027-01-03-factcheck1" });
   }
+  if (request.method === "OPTIONS") return json({ ok: true });
   if (request.method === "POST" && !originAllowed(request)) {
     return json({ ok: false, error: "Not allowed." }, 403);
   }
