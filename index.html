@@ -135,6 +135,40 @@
 (function () {
   try {
     var nativeSynth = ("speechSynthesis" in window) ? window.speechSynthesis : null;
+    /* Kapil ke Android WebView mein speechSynthesis ke saath
+       SpeechSynthesisUtterance bhi hai hi nahi (photo 2027-01-02:
+       "SpeechSynthesisUtterance is not defined"). Lecture/Listen code
+       utterance banate hi crash ho jata tha. App bundle se pehle
+       polyfill do; awaaz AndroidTTS/server se aayegi. */
+    var utterancePolyfilled = false;
+    if (typeof window.SpeechSynthesisUtterance !== "function") {
+      utterancePolyfilled = true;
+      function CmUtterance(text) {
+        this.text = text == null ? "" : String(text);
+        this.lang = ""; this.voice = null;
+        this.rate = 1; this.pitch = 1; this.volume = 1;
+        this.onstart = null; this.onend = null; this.onerror = null;
+        this.onpause = null; this.onresume = null;
+        this.onboundary = null; this.onmark = null;
+        this._listeners = {};
+      }
+      CmUtterance.prototype.addEventListener = function (name, fn) {
+        (this._listeners[name] = this._listeners[name] || []).push(fn);
+      };
+      CmUtterance.prototype.removeEventListener = function (name, fn) {
+        var a = this._listeners[name] || [], i = a.indexOf(fn);
+        if (i >= 0) a.splice(i, 1);
+      };
+      CmUtterance.prototype.dispatchEvent = function (ev) {
+        var name = ev && ev.type, a = (this._listeners[name] || []).slice();
+        for (var i = 0; i < a.length; i++) { try { a[i].call(this, ev); } catch (e) {} }
+        var h = this["on" + name];
+        if (typeof h === "function") { try { h.call(this, ev); } catch (e) {} }
+        return true;
+      };
+      try { Object.defineProperty(window, "SpeechSynthesisUtterance", { value: CmUtterance, configurable: true, writable: true }); }
+      catch (e) { try { window.SpeechSynthesisUtterance = CmUtterance; } catch (e2) {} }
+    }
     var LANGS = ["hi-IN","pa-IN","en-IN","mr-IN","bn-IN","gu-IN","ur-IN","ta-IN","te-IN","kn-IN","ml-IN","or-IN","as-IN"];
     var queue = [], current = null, paused = false, seq = 0;
     var androidWaiters = {};
@@ -193,7 +227,14 @@
       }
     };
     function fire(utt, name, err) {
-      try { if (typeof utt[name] === "function") utt[name](err ? { error: err } : {}); } catch (e) {}
+      var ev = err ? { error: err } : {};
+      ev.type = name.replace(/^on/, ""); ev.utterance = utt;
+      try {
+        if (utt._listeners && utt._listeners[ev.type]) {
+          utt._listeners[ev.type].slice().forEach(function (fn) { try { fn.call(utt, ev); } catch (e) {} });
+        }
+      } catch (e) {}
+      try { if (typeof utt[name] === "function") utt[name](ev); } catch (e) {}
     }
     function nativeVoices() {
       try { return nativeSynth ? (nativeSynth.getVoices() || []) : []; } catch (e) { return []; }
@@ -306,7 +347,7 @@
       if (window.AndroidTTS) { androidSpeak(item); return; }
       var voice = (utt.voice && utt.voice.voiceURI && String(utt.voice.voiceURI).indexOf("cm-teacher-") === 0)
         ? null : (utt.voice || nativeVoiceFor(utt.lang));
-      if (nativeSynth && voice) nativeSpeak(item, voice);
+      if (nativeSynth && voice && !utterancePolyfilled) nativeSpeak(item, voice);
       else playServer(item);
     }
     var synth = {
@@ -354,14 +395,24 @@
         else { try { if (nativeSynth) nativeSynth.resume(); } catch (e) {} }
         next();
       },
-      addEventListener: function (name, fn) { if (nativeSynth && nativeSynth.addEventListener) nativeSynth.addEventListener(name, fn); },
-      removeEventListener: function (name, fn) { if (nativeSynth && nativeSynth.removeEventListener) nativeSynth.removeEventListener(name, fn); }
+      _vcListeners: [],
+      addEventListener: function (name, fn) {
+        if (name === "voiceschanged") synth._vcListeners.push(fn);
+        if (nativeSynth && nativeSynth.addEventListener) { try { nativeSynth.addEventListener(name, fn); } catch (e) {} }
+      },
+      removeEventListener: function (name, fn) {
+        var i = synth._vcListeners.indexOf(fn); if (i >= 0) synth._vcListeners.splice(i, 1);
+        if (nativeSynth && nativeSynth.removeEventListener) { try { nativeSynth.removeEventListener(name, fn); } catch (e) {} }
+      }
     };
     try {
       Object.defineProperty(window, "speechSynthesis", { value: synth, configurable: true });
     } catch (e) { try { window.speechSynthesis = synth; } catch (e2) {} }
     if (nativeSynth && "onvoiceschanged" in nativeSynth) {
-      nativeSynth.onvoiceschanged = function () { try { if (synth.onvoiceschanged) synth.onvoiceschanged(); } catch (e) {} };
+      nativeSynth.onvoiceschanged = function () {
+        try { if (synth.onvoiceschanged) synth.onvoiceschanged(); } catch (e) {}
+        synth._vcListeners.slice().forEach(function (fn) { try { fn(); } catch (e) {} });
+      };
     }
   } catch (e) { /* purani awaaz hi chalegi */ }
 })();
