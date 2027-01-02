@@ -376,7 +376,7 @@
       var dialogs = document.querySelectorAll('[role="dialog"][aria-label="Ask AI"]');
       for (var i = 0; i < dialogs.length; i++) setup(dialogs[i]);
     }
-    new MutationObserver(scan).observe(document.documentElement, { childList: true, subtree: true });
+    var cmCamScheduled=false; new MutationObserver(function(){ if(cmCamScheduled) return; cmCamScheduled=true; requestAnimationFrame(function(){ cmCamScheduled=false; scan(); }); }).observe(document.documentElement, { childList: true, subtree: true });
     scan();
   } catch (e) { /* camera na lage to Ask AI waisa hi chalega */ }
 })();
@@ -694,7 +694,7 @@
       } catch (e) {}
     }
     try {
-      var cmObs = new MutationObserver(function () { cmSettingsCard(); });
+      var cmObsScheduled=false; var cmObs = new MutationObserver(function () { if(cmObsScheduled) return; cmObsScheduled=true; requestAnimationFrame(function(){ cmObsScheduled=false; cmSettingsCard(); }); });
       var cmStartObs = function () {
         cmSettingsCard();
         if (document.body) cmObs.observe(document.body, { childList: true, subtree: true });
@@ -849,80 +849,118 @@ App khul na raha ho to neeche diye email par likho, account delete kar diya jaye
     </script>
   
 <script>
-/* Ask AI writing box (Kapil 2027-01-02 photo): safed lambi pill,
-   kaala + baayein, Message placeholder, kaala mic, halke neele gole
-   mein send. Poora Ask AI safed/kaala/halka-neela. */
+/* Ask AI look (Kapil 2027-01-02 photo): hamesha safed background,
+   halke grey assistant bubble, halka neela user bubble, kaala text,
+   safed pill composer (+ / Message / mic / halka neela send gola).
+   Dark mode mein bhi yahi look. Performance: observer debounced,
+   apni DOM badlav par loop nahi, styled element dobara nahi chhuta. */
 (function () {
   try {
     var MIC_SVG = '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#111" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3" fill="#111" stroke="none"></rect><path d="M5 10a7 7 0 0 0 14 0"></path><path d="M12 19v3"></path></svg>';
-    function isDark() {
-      var h = document.documentElement;
-      return h.classList.contains("dark") || h.dataset.theme === "dark" ||
-        document.body.classList.contains("dark");
-    }
+    var scheduled = false, styling = false;
+    function set(el, prop, val) { if (el && el.style[prop] !== val) el.style[prop] = val; }
     function styleDialog(dialog) {
-      if (isDark()) return;
-      dialog.style.setProperty("--surface", "#ffffff");
-      dialog.style.setProperty("--surface-alt", "#f3f7fb");
-      dialog.style.setProperty("--border", "#dbe7f3");
-      dialog.style.setProperty("--accent", "#38bdf8");
-      dialog.style.setProperty("--accent-soft", "#e0f2fe");
-      dialog.style.setProperty("--on-accent", "#111111");
-      dialog.style.background = "#ffffff";
-      dialog.style.color = "#111111";
+      var vars = {"--bg":"#ffffff","--surface":"#f0f0f0","--surface-alt":"#f0f0f0","--border":"#e3e3e3","--accent":"#a8d8ff","--accent-soft":"#bfe3ff","--on-accent":"#111111","--dim":"#555555","--sec5-bg":"#f0f0f0","--sec6-bg":"#e8f4ff","--gold-soft":"#fff7e0","--bad-soft":"#ffecec"};
+      for (var k in vars) dialog.style.setProperty(k, vars[k]);
+      set(dialog, "background", "rgba(0,0,0,.35)");
+      var panel = dialog.firstElementChild;
+      if (panel) {
+        set(panel, "background", "#ffffff"); set(panel, "color", "#111111");
+        set(panel, "borderRadius", "28px 28px 0 0");
+        set(panel, "boxShadow", "0 -4px 24px rgba(0,0,0,.12)");
+        set(panel, "maxHeight", "92dvh");
+      }
+      var h2 = dialog.querySelector("h2");
+      if (h2) set(h2, "color", "#111111");
+      var close = dialog.querySelector('button[aria-label="Close AI"]');
+      if (close) { set(close,"background","#f0f0f0"); set(close,"color","#111111"); set(close,"boxShadow","none"); }
+      /* Bubbles: user ml-8 halka neela dayein, assistant mr-4 halka grey */
+      var bubbles = dialog.querySelectorAll("div.rounded-2xl");
+      for (var i = 0; i < bubbles.length; i++) {
+        var b = bubbles[i];
+        if (b.dataset.cmBubble) continue;
+        var cls = b.className || "";
+        if (cls.indexOf("ml-8") >= 0) {
+          b.dataset.cmBubble = "user";
+          set(b,"background","#bfe3ff"); set(b,"color","#111111");
+          set(b,"borderRadius","24px"); set(b,"boxShadow","none");
+          set(b,"marginLeft","auto"); set(b,"maxWidth","86%"); set(b,"width","fit-content");
+        } else if (cls.indexOf("mr-4") >= 0 || cls.indexOf("bg-[var(--surface)]") >= 0) {
+          b.dataset.cmBubble = "ai";
+          set(b,"background","#f0f0f0"); set(b,"color","#111111");
+          set(b,"borderRadius","24px"); set(b,"boxShadow","none");
+          set(b,"maxWidth","92%");
+        }
+        set(b,"contentVisibility","auto");
+      }
       var form = dialog.querySelector("form");
       var input = dialog.querySelector('input[aria-label="Write your question"]');
       if (!form || !input) return;
-      form.style.background = "#ffffff";
-      form.style.border = "1px solid #dbe7f3";
-      form.style.borderRadius = "999px";
-      form.style.boxShadow = "0 2px 14px rgba(56,189,248,.18)";
-      form.style.padding = "6px 8px";
-      form.style.alignItems = "center";
-      form.style.gap = "4px";
-      input.placeholder = "Message";
-      input.style.background = "transparent";
-      input.style.border = "none";
-      input.style.boxShadow = "none";
-      input.style.outline = "none";
-      input.style.color = "#111111";
-      input.style.caretColor = "#0284c7";
-      input.style.fontSize = "18px";
-      input.style.minHeight = "48px";
+      set(form,"background","#ffffff"); set(form,"border","1px solid #e0e0e0");
+      set(form,"borderRadius","999px"); set(form,"boxShadow","0 1px 8px rgba(0,0,0,.08)");
+      set(form,"padding","5px 6px"); set(form,"alignItems","center"); set(form,"gap","2px");
+      set(form,"maxWidth","100%"); set(form,"boxSizing","border-box");
+      if (input.placeholder !== "Message") input.placeholder = "Message";
+      set(input,"background","transparent"); set(input,"border","none");
+      set(input,"boxShadow","none"); set(input,"outline","none");
+      set(input,"color","#111111"); set(input,"caretColor","#0284c7");
+      set(input,"fontSize","18px"); set(input,"minHeight","48px"); set(input,"minWidth","0");
       var btns = form.querySelectorAll("button");
-      for (var i = 0; i < btns.length; i++) {
-        var b = btns[i], label = b.getAttribute("aria-label") || "";
-        b.style.boxShadow = "none";
+      for (var j = 0; j < btns.length; j++) {
+        var btn = btns[j], label = btn.getAttribute("aria-label") || "";
+        set(btn,"boxShadow","none"); set(btn,"flexShrink","0");
         if (label.indexOf("Photo se sawal") >= 0) {
-          b.innerHTML = '<span style="font-size:30px;line-height:1;color:#111;font-weight:400">+</span>';
-          b.style.background = "transparent"; b.style.border = "none";
-          b.style.width = "44px"; b.style.minHeight = "48px"; b.style.flexShrink = "0";
-          form.insertBefore(b, form.firstChild);
+          if (!btn.dataset.cmPlus) { btn.innerHTML = '<span style="font-size:30px;line-height:1;color:#111;font-weight:400">+</span>'; btn.dataset.cmPlus = "1"; }
+          set(btn,"background","transparent"); set(btn,"border","none");
+          set(btn,"width","44px"); set(btn,"minHeight","48px");
+          if (form.firstChild !== btn) form.insertBefore(btn, form.firstChild);
         } else if (label.indexOf("Mic") >= 0 || label.indexOf("Speak Your Question") >= 0) {
-          if (!b.dataset.cmMicIcon) { b.innerHTML = MIC_SVG; b.dataset.cmMicIcon = "1"; }
-          if (label.indexOf("Stop") < 0) b.style.background = "transparent";
-          b.style.border = "none"; b.style.width = "44px";
-          b.style.minHeight = "48px"; b.style.flexShrink = "0";
-          form.insertBefore(b, input.nextSibling);
+          var stopping = label.indexOf("Stop") >= 0;
+          if (!btn.dataset.cmMicIcon || btn.dataset.cmMicState !== (stopping ? "stop" : "mic")) {
+            btn.innerHTML = stopping ? '<span style="display:block;width:16px;height:16px;border-radius:4px;background:#111"></span>' : MIC_SVG;
+            btn.dataset.cmMicIcon = "1"; btn.dataset.cmMicState = stopping ? "stop" : "mic";
+          }
+          set(btn,"background", stopping ? "#bfe3ff" : "transparent");
+          set(btn,"border","none"); set(btn,"width","44px"); set(btn,"minHeight","48px");
+          set(btn,"borderRadius","999px");
+          if (input.nextSibling !== btn) form.insertBefore(btn, input.nextSibling);
         } else if (label === "Send Question") {
-          b.innerHTML = '<span style="font-size:22px;line-height:1;color:#111;font-weight:800">↑</span>';
-          b.style.background = "#bae6fd"; b.style.border = "none";
-          b.style.width = "48px"; b.style.height = "48px";
-          b.style.minHeight = "48px"; b.style.borderRadius = "999px";
-          b.style.padding = "0"; b.style.flexShrink = "0";
-          form.appendChild(b);
+          if (!btn.dataset.cmSend) { btn.innerHTML = '<span style="font-size:22px;line-height:1;color:#111;font-weight:800">↑</span>'; btn.dataset.cmSend = "1"; }
+          set(btn,"background","#a8d8ff"); set(btn,"border","none");
+          set(btn,"width","48px"); set(btn,"height","48px"); set(btn,"minHeight","48px");
+          set(btn,"borderRadius","999px"); set(btn,"padding","0");
+          if (form.lastChild !== btn) form.appendChild(btn);
         } else if (label === "Clear Question") {
-          b.style.background = "transparent"; b.style.border = "none";
-          b.style.color = "#111"; b.style.width = "36px"; b.style.minHeight = "48px";
+          set(btn,"background","transparent"); set(btn,"border","none");
+          set(btn,"color","#111111"); set(btn,"width","36px"); set(btn,"minHeight","48px");
         }
       }
     }
     function scan() {
-      var dialogs = document.querySelectorAll('[role="dialog"][aria-label="Ask AI"]');
-      for (var i = 0; i < dialogs.length; i++) styleDialog(dialogs[i]);
+      scheduled = false;
+      if (styling) return;
+      styling = true;
+      try {
+        var dialogs = document.querySelectorAll('[role="dialog"][aria-label="Ask AI"]');
+        for (var i = 0; i < dialogs.length; i++) styleDialog(dialogs[i]);
+      } catch (e) {}
+      styling = false;
     }
-    new MutationObserver(scan).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-label", "class"] });
-    scan();
+    function schedule() {
+      if (scheduled || styling) return;
+      scheduled = true;
+      if (window.requestAnimationFrame) requestAnimationFrame(scan);
+      else setTimeout(scan, 50);
+    }
+    new MutationObserver(schedule).observe(document.documentElement, { childList: true, subtree: true });
+    schedule();
+    /* Performance: page chhupa ho to animations band */
+    document.addEventListener("visibilitychange", function () {
+      document.documentElement.classList.toggle("cm-page-hidden", document.hidden);
+    });
+    var st = document.createElement("style");
+    st.textContent = ".cm-page-hidden *, .cm-page-hidden *::before, .cm-page-hidden *::after { animation-play-state: paused !important; transition: none !important; } @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; } }";
+    document.head.appendChild(st);
   } catch (e) { /* design na lage to Ask AI waisa hi chalega */ }
 })();
 </script>
