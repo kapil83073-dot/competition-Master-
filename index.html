@@ -125,23 +125,70 @@
 </script>
 
     <script>
-/* Competition Master teacher awaaz fix (2027-01-02):
-   Android WebView mein aksar Hindi voice nahi milti, isliye teacher
-   chup reh jata tha. Ab kram: (1) phone ki apni voice agar us bhasha
-   ki hai, (2) Android app ka native TTS (AndroidTTS bridge),
-   (3) server /api/tts se awaaz. Teeno fail hon tabhi error. */
+/* Competition Master teacher awaaz fix v2 (2027-01-02):
+   App ka watchdog 3 second mein onstart na mile to awaaz band kar
+   deta tha, aur purana fallback 3.5-4s baad shuru hota tha — isliye
+   fallback kabhi chalta hi nahi tha. Ab Android app mein pehle
+   phone ka native TTS, saath mein server awaaz pehle se mangwa kar
+   taiyaar, 1.4s mein phone awaaz na aaye to server awaaz turant.
+   Neeche status line + "Awaaz test karo" button bhi hai. */
 (function () {
   try {
     var nativeSynth = ("speechSynthesis" in window) ? window.speechSynthesis : null;
     var LANGS = ["hi-IN","pa-IN","en-IN","mr-IN","bn-IN","gu-IN","ur-IN","ta-IN","te-IN","kn-IN","ml-IN","or-IN","as-IN"];
     var queue = [], current = null, paused = false, seq = 0;
     var androidWaiters = {};
+    var statusMsg = "Awaaz: taiyaar";
+    var bar = null, statusEl = null, showUntil = 0;
+    function setStatus(m) {
+      statusMsg = m; showUntil = Date.now() + 15000;
+      if (statusEl) statusEl.textContent = m;
+      if (bar) bar.style.display = "flex";
+    }
+    window.__cmAwaazStatus = setStatus;
+    function ensureBar() {
+      if (bar || !document.body) return;
+      bar = document.createElement("div");
+      bar.id = "cm-awaaz-bar";
+      bar.style.cssText = "position:fixed;left:10px;right:10px;bottom:74px;z-index:99999;display:none;align-items:center;gap:8px;background:rgba(20,24,40,.94);color:#fff;border-radius:14px;padding:8px 10px;font:600 13px system-ui,sans-serif;box-shadow:0 4px 18px rgba(0,0,0,.35)";
+      statusEl = document.createElement("span");
+      statusEl.style.cssText = "flex:1;line-height:1.35";
+      statusEl.textContent = statusMsg;
+      var btn = document.createElement("button");
+      btn.textContent = "🔊 Awaaz test karo";
+      btn.style.cssText = "background:#22c55e;color:#fff;border:0;border-radius:999px;padding:8px 12px;font:700 13px system-ui,sans-serif;white-space:nowrap";
+      btn.onclick = function () {
+        var extra = "";
+        try { if (window.AndroidTTS && window.AndroidTTS.status) extra = " (" + window.AndroidTTS.status() + ")"; } catch (e) {}
+        setStatus("Awaaz test chal raha hai…" + extra);
+        var u = new SpeechSynthesisUtterance("नमस्ते, मैं आपका शिक्षक हूँ। आवाज़ आ रही है।");
+        u.lang = "hi-IN"; u.rate = 1;
+        u.onstart = function () { setStatus("✅ Awaaz test: awaaz aa rahi hai" + extra); };
+        u.onend = function () { setStatus("✅ Awaaz test poora hua" + extra); };
+        u.onerror = function (e) { setStatus("❌ Awaaz test fail: " + ((e && e.error) || "unknown") + extra); };
+        synth.speak(u);
+      };
+      bar.appendChild(statusEl); bar.appendChild(btn);
+      document.body.appendChild(bar);
+    }
+    setInterval(function () {
+      try { ensureBar(); } catch (e) { return; }
+      if (!bar) return;
+      var t = (document.body && document.body.innerText) || "";
+      var teacherPage = t.indexOf("Stream on TV") >= 0 || t.indexOf("board par step-by-step") >= 0;
+      bar.style.display = (teacherPage || Date.now() < showUntil) ? "flex" : "none";
+    }, 900);
     window.__cmTtsEvent = function (id, type) {
       var w = androidWaiters[id];
       if (!w) return;
-      if (type === "start") { w.started = true; fire(w.utt, "onstart"); }
+      if (type === "start") { w.started = true; setStatus("✅ Awaaz phone se aa rahi hai"); fire(w.utt, "onstart"); }
       else if (type === "done") { delete androidWaiters[id]; finish(w, null); }
-      else if (type === "error") { delete androidWaiters[id]; serverSpeak(w); }
+      else if (String(type).indexOf("error") === 0) {
+        delete androidWaiters[id];
+        w.androidError = String(type).slice(6) || "error";
+        setStatus("Phone awaaz nahi chali (" + w.androidError + ") — server awaaz try ho rahi hai…");
+        playServer(w);
+      }
     };
     function fire(utt, name, err) {
       try { if (typeof utt[name] === "function") utt[name](err ? { error: err } : {}); } catch (e) {}
@@ -163,74 +210,89 @@
     }
     function finish(item, err) {
       if (current === item) current = null;
-      if (err) fire(item.utt, "onerror", err); else fire(item.utt, "onend");
+      if (err) { setStatus("❌ Awaaz nahi aayi: " + err + (item.androidError ? " / phone: " + item.androidError : "") + (item.serverError ? " / server: " + item.serverError : "")); fire(item.utt, "onerror", err); }
+      else fire(item.utt, "onend");
       next();
     }
-    function serverSpeak(item) {
-      if (item.cancelled) return;
-      var utt = item.utt;
-      fetch("/api/tts", {
+    function prefetchServer(item) {
+      if (item.serverPromise) return item.serverPromise;
+      item.serverPromise = fetch("/api/tts", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: utt.text, lang: utt.lang || "hi-IN" })
+        body: JSON.stringify({ text: item.utt.text, lang: item.utt.lang || "hi-IN" })
       }).then(function (r) {
-        if (!r.ok) throw new Error("tts " + r.status);
+        if (!r.ok) return r.text().then(function (t) { throw new Error("server " + r.status + " " + t.slice(0, 80)); });
         return r.blob();
-      }).then(function (blob) {
+      });
+      item.serverPromise.catch(function () {});
+      return item.serverPromise;
+    }
+    function playServer(item) {
+      if (item.cancelled || item.serverPlaying) return;
+      item.serverPlaying = true;
+      prefetchServer(item).then(function (blob) {
         if (item.cancelled) return;
         var url = URL.createObjectURL(blob);
         var audio = new Audio(url);
         item.audio = audio;
-        audio.playbackRate = Math.min(2, Math.max(0.5, utt.rate || 1));
-        audio.onplaying = function () { if (!item.started) { item.started = true; fire(utt, "onstart"); } };
+        audio.playbackRate = Math.min(2, Math.max(0.5, item.utt.rate || 1));
+        audio.onplaying = function () { if (!item.started) { item.started = true; setStatus("✅ Awaaz server se aa rahi hai"); fire(item.utt, "onstart"); } };
         audio.onended = function () { URL.revokeObjectURL(url); finish(item, null); };
-        audio.onerror = function () { URL.revokeObjectURL(url); finish(item, "synthesis-failed"); };
+        audio.onerror = function () { URL.revokeObjectURL(url); item.serverError = "audio-play-error"; finish(item, "synthesis-failed"); };
         var p = audio.play();
-        if (p && p.catch) p.catch(function () { finish(item, "not-allowed"); });
+        if (p && p.catch) p.catch(function (e) { item.serverError = "play-blocked"; finish(item, "not-allowed"); });
         if (paused) audio.pause();
-      }).catch(function () { finish(item, "synthesis-failed"); });
+      }).catch(function (e) {
+        item.serverError = String((e && e.message) || e).slice(0, 90);
+        finish(item, "synthesis-failed");
+      });
     }
     function androidSpeak(item) {
       var utt = item.utt;
       var id = "cm" + (++seq);
       item.androidId = id;
       androidWaiters[id] = item;
+      prefetchServer(item); /* server awaaz saath mein taiyaar rakho */
+      setStatus("Awaaz phone se try ho rahi hai…");
       try {
         window.AndroidTTS.speak(id, String(utt.text || ""), String(utt.lang || "hi-IN"),
           Number(utt.rate || 1), Number(utt.pitch || 1));
-        /* Native engine jawab hi na de to server awaaz par jao. */
         setTimeout(function () {
           if (androidWaiters[id] === item && !item.started && !item.cancelled) {
             delete androidWaiters[id];
+            item.androidError = item.androidError || "no-start-1.4s";
             try { window.AndroidTTS.stop(); } catch (e) {}
-            serverSpeak(item);
+            setStatus("Phone awaaz der kar rahi hai — server awaaz chala rahe hain…");
+            playServer(item);
           }
-        }, 4000);
-      } catch (e) { delete androidWaiters[id]; serverSpeak(item); }
+        }, 1400);
+      } catch (e) { delete androidWaiters[id]; item.androidError = "bridge-error"; playServer(item); }
     }
     function nativeSpeak(item, voice) {
       var utt = item.utt;
+      setStatus("Awaaz browser voice se try ho rahi hai…");
       try {
         if (voice) utt.voice = voice;
         var oldStart = utt.onstart, oldEnd = utt.onend, oldErr = utt.onerror;
-        utt.onstart = function (e) { item.started = true; if (oldStart) oldStart(e); };
+        utt.onstart = function (e) { item.started = true; setStatus("✅ Awaaz browser se aa rahi hai"); if (oldStart) oldStart(e); };
         utt.onend = function (e) { utt.onstart = oldStart; utt.onend = oldEnd; utt.onerror = oldErr; if (current === item) current = null; if (oldEnd) oldEnd(e); next(); };
         utt.onerror = function (e) {
           utt.onstart = oldStart; utt.onend = oldEnd; utt.onerror = oldErr;
           var code = e && e.error;
           if (code === "interrupted" || code === "canceled") { if (current === item) current = null; if (oldErr) oldErr(e); next(); return; }
-          if (!item.started && !item.cancelled) { if (window.AndroidTTS) androidSpeak(item); else serverSpeak(item); }
+          if (!item.started && !item.cancelled) playServer(item);
           else { if (current === item) current = null; if (oldErr) oldErr(e); next(); }
         };
+        prefetchServer(item);
         nativeSynth.speak(utt);
         setTimeout(function () {
           if (current === item && !item.started && !item.cancelled && !paused) {
             try { nativeSynth.cancel(); } catch (e) {}
             utt.onstart = oldStart; utt.onend = oldEnd; utt.onerror = oldErr;
-            if (window.AndroidTTS) androidSpeak(item); else serverSpeak(item);
+            playServer(item);
           }
-        }, 3500);
-      } catch (e) { if (window.AndroidTTS) androidSpeak(item); else serverSpeak(item); }
+        }, 1800);
+      } catch (e) { playServer(item); }
     }
     function next() {
       if (current || paused) return;
@@ -239,31 +301,33 @@
       current = item;
       var utt = item.utt;
       if (!utt.text || utt.volume === 0) { finish(item, null); return; }
+      if (window.AndroidTTS) { androidSpeak(item); return; }
       var voice = (utt.voice && utt.voice.voiceURI && String(utt.voice.voiceURI).indexOf("cm-teacher-") === 0)
         ? null : (utt.voice || nativeVoiceFor(utt.lang));
       if (nativeSynth && voice) nativeSpeak(item, voice);
-      else if (window.AndroidTTS) androidSpeak(item);
-      else serverSpeak(item);
+      else playServer(item);
     }
     var synth = {
       get speaking() { return !!current; },
       get pending() { return queue.length > 0; },
       get paused() { return paused; },
       getVoices: function () {
-        var vs = nativeVoices().slice();
-        var have = {};
-        vs.forEach(function (v) { have[String(v.lang || "").toLowerCase().replace("_", "-")] = 1; });
-        syntheticVoices().forEach(function (v) { if (!have[v.lang.toLowerCase()]) vs.push(v); });
-        return vs;
+        /* SIRF phone ki asli voices. Nakli (plain-object) voice mat do:
+           lecture page use utterance.voice mein lagata hai aur Android
+           WebView wahan TypeError phenk deta hai — lecture khulte hi
+           error screen aa jati thi (2027-01-02). Hindi voice na mile to
+           app voice khaali chhodta hai aur speak() phone/server awaaz
+           par jata hai. */
+        try { return nativeVoices().slice(); } catch (e) { return []; }
       },
-      speak: function (utt) { queue.push({ utt: utt, started: false, cancelled: false }); next(); },
+      speak: function (utt) { try { queue.push({ utt: utt, started: false, cancelled: false }); next(); } catch (e) { try { if (utt && utt.onerror) utt.onerror({ error: "synthesis-failed" }); } catch (e2) {} } },
       cancel: function () {
         queue.forEach(function (i) { i.cancelled = true; });
         queue = [];
         if (current) {
           var item = current; current = null; item.cancelled = true;
           if (item.audio) { try { item.audio.pause(); } catch (e) {} }
-          if (item.androidId) { delete androidWaiters[item.androidId]; try { window.AndroidTTS.stop(); } catch (e) {} }
+          if (item.androidId) { delete androidWaiters[item.androidId]; try { if (window.AndroidTTS) window.AndroidTTS.stop(); } catch (e) {} }
           fire(item.utt, "onerror", "canceled");
         }
         try { if (nativeSynth) nativeSynth.cancel(); } catch (e) {}
@@ -278,7 +342,7 @@
       resume: function () {
         var wasPaused = paused; paused = false;
         if (current && current.audio) { var p = current.audio.play(); if (p && p.catch) p.catch(function () {}); }
-        else if (current && current.androidId && wasPaused) { var item = current; item.started = false; androidSpeak(item); }
+        else if (current && current.androidId && wasPaused) { var item = current; item.started = false; item.serverPlaying = false; androidSpeak(item); }
         else { try { if (nativeSynth) nativeSynth.resume(); } catch (e) {} }
         next();
       },
@@ -293,6 +357,7 @@
     }
   } catch (e) { /* purani awaaz hi chalegi */ }
 })();
+
 </script>
 
     

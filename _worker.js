@@ -360,14 +360,32 @@ async function handleTts(request, env) {
   }
   const audios = [];
   for (const chunk of chunks) {
-    const url = "https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl="
-      + encodeURIComponent(tl) + "&q=" + encodeURIComponent(chunk);
-    let res;
-    try {
-      res = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36" } });
-    } catch { return json({ ok: false, error: "Awaaz server tak nahi pahuncha — internet check karo." }, 502); }
-    if (!res.ok) return json({ ok: false, error: "Awaaz nahi ban payi — thodi der baad phir koshish karo." }, 502);
-    audios.push(new Uint8Array(await res.arrayBuffer()));
+    const q = encodeURIComponent(chunk);
+    const urls = [
+      "https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=" + encodeURIComponent(tl) + "&q=" + q,
+      "https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=" + encodeURIComponent(tl) + "&q=" + q,
+    ];
+    let got = null, lastStatus = 0;
+    for (const url of urls) {
+      try {
+        const res = await fetch(url, {
+          headers: {
+            "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36",
+            "Referer": "https://translate.google.com/",
+            "Accept": "audio/mpeg,audio/*",
+          },
+        });
+        lastStatus = res.status;
+        const ct = res.headers.get("Content-Type") || "";
+        if (res.ok && (ct.includes("audio") || ct.includes("octet-stream"))) {
+          got = new Uint8Array(await res.arrayBuffer());
+          if (got.length > 500) break;
+          got = null;
+        }
+      } catch { lastStatus = -1; }
+    }
+    if (!got) return json({ ok: false, error: "Awaaz nahi ban payi (upstream " + lastStatus + ") — thodi der baad phir koshish karo." }, 502);
+    audios.push(got);
   }
   const total = audios.reduce((n, a) => n + a.length, 0);
   const out = new Uint8Array(total);
@@ -818,6 +836,7 @@ async function handleApi(request, env, ctx, url) {
   }
   if (request.method === "POST" && path === "/api/google-login") return handleGoogleLogin(request);
   if (request.method === "POST" && path === "/api/tts") return handleTts(request, env);
+  if (request.method === "GET" && path === "/api/tts") return json({ ok: true, route: "tts", version: "awaaz-v2" });
   if (request.method === "POST" && path === "/api/transcribe") return handleTranscribe(request, env);
   if (request.method === "POST" && path === "/api/ask") return handleAsk(request, env);
   if (request.method === "POST" && path === "/api/translate-lesson") return handleTranslateLesson(request, env);
