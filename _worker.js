@@ -463,7 +463,7 @@ async function handleTranscribe(request, env) {
     if (!text) throw new Error("empty transcript");
     return json({ ok: true, text, detectedLanguage, answerLanguage });
   } catch {
-    return json({ ok: false, error: "Is baar awaaz likh nahi payi — ek baar phir saaf bolo." }, 502);
+    return json({ ok: false, error: "Is baar awaaz likh nahi payi — ek baar phir saaf bolo. (" + String(body.mimeType || "?") + ")" }, 502);
   }
 }
 
@@ -486,37 +486,51 @@ async function handleAskImage(request, env) {
   }
   const dataUrl = image.startsWith("data:") ? image : `data:image/jpeg;base64,${image}`;
   const system = "तुम एक अनुभवी शिक्षक हो जो हरियाणा (HSSC/CET/Police), SSC CGL और हरियाणा सामान्य ज्ञान की तैयारी कराने में माहिर हो। Photo mein jo dikhe use pehle dhyaan se padho/dekho, phir sawal ka jawab aasaan Hindi mein step-by-step do — mushkil shabd ka English arth bracket mein. Photo mein sawal likha ho to use hal karke samjhao. Jo photo mein saaf na dikhe, woh mat gadho — saaf bolo ki ye hissa padh nahi paya. Jawab chhota aur saaf rakho.";
-  const textOf = (out) => String((out && (out.response || out.description || out.text)) || "").trim();
+  const textOf = (out) => String((out && (out.answer || out.response || out.description || out.text || out.caption)) || "").trim();
+  const errors = [];
   try {
     let answer = "";
+    // 1) Moondream 3.1 (2027-01-03): purana llava model Cloudflare ne
+    // 2026-11-20 ko band kar diya tha, isliye photo ka jawab nahi
+    // milta tha. Moondream query task: image data-URI + question.
     try {
-      const out = await env.AI.run("@cf/meta/llama-3.2-11b-vision-instruct", {
-        messages: [
-          { role: "system", content: system },
-          { role: "user", content: question },
-        ],
+      const out = await env.AI.run("@cf/moondream/moondream3.1-9B-A2B", {
+        task: "query",
         image: dataUrl,
+        question: `${system}\n\nSawal: ${question}\n\nPhoto mein likha hai to pehle woh padhkar batao, phir jawab do. Jawab aasaan Hindi (Devanagari) mein do.`,
+        reasoning: false,
         max_tokens: 700,
       });
       answer = textOf(out);
-    } catch (err) {
-      // Meta license agree na ho (5016) ya model fail ho to dusra
-      // free vision model; photo phir bhi save nahi hoti.
-      const b64 = dataUrl.split(",")[1] || "";
-      const binary = atob(b64);
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-      const out = await env.AI.run("@cf/llava-hf/llava-1.5-7b-hf", {
-        image: [...bytes],
-        prompt: `${system}\n\nSawal: ${question}`,
-        max_tokens: 700,
-      });
-      answer = textOf(out);
+    } catch (err) { errors.push("moondream:" + String((err && err.message) || err).slice(0, 120)); }
+    // 2) Llama Vision fallback: pehle Meta license "agree" (5016),
+    // phir messages + image.
+    if (!answer) {
+      try {
+        try { await env.AI.run("@cf/meta/llama-3.2-11b-vision-instruct", { prompt: "agree" }); } catch { /* pehle se agree ho sakta hai */ }
+        const out = await env.AI.run("@cf/meta/llama-3.2-11b-vision-instruct", {
+          messages: [
+            { role: "system", content: system },
+            { role: "user", content: question },
+          ],
+          image: dataUrl,
+          max_tokens: 700,
+        });
+        answer = textOf(out);
+      } catch (err) { errors.push("llama-vision:" + String((err && err.message) || err).slice(0, 120)); }
     }
-    if (!answer) throw new Error("empty answer");
+    if (!answer) throw new Error(errors.join(" | ") || "empty answer");
+    // Jawab Hindi mein na aaye to Hindi mein badal do.
+    if (!/[\u0900-\u097F]/.test(answer) && !/\b(hai|mein|ka|ki|ke|sawal|jawab|photo)\b/i.test(answer)) {
+      try {
+        answer = await aiText(env, ASK_MODEL,
+          "Tum ek Hindi teacher ho. Diye gaye jawab ko aasaan Hindi (Devanagari) mein badlo, mushkil shabd ka English arth bracket mein. Koi nayi baat mat jodo.",
+          answer, 700);
+      } catch { /* asal jawab hi rakho */ }
+    }
     return json({ ok: true, answer });
-  } catch {
-    return json({ ok: false, error: "Photo ka jawab nahi mila — saaf photo phir bhejo." }, 502);
+  } catch (err) {
+    return json({ ok: false, error: "Photo ka jawab nahi mila — saaf photo phir bhejo. (" + String((err && err.message) || err).slice(0, 160) + ")" }, 502);
   }
 }
 
